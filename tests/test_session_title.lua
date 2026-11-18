@@ -58,7 +58,17 @@ ok(a:_augmentations(false):find("set_title", 1, true) == nil, "nudge absent when
 -- (e) toolset membership
 local function has(t, n) for _, x in ipairs(t) do if x == n then return true end end return false end
 ok(has(Agent._tool_names({}), "set_title"), "set_title in the normal toolset")
-ok(not has(Agent._tool_names({ subagent = true }), "set_title"), "set_title excluded from the subagent toolset")
+ok(not has(Agent._tool_names({ subagent = true, ephemeral = true }), "set_title"), "set_title excluded from the subagent toolset (subagent runs are ephemeral)")
+ok(not has(Agent._tool_names({ ephemeral = true }), "set_title"), "set_title excluded from an ephemeral (--no-session) toolset")
+
+-- (f) an ephemeral run omits the titling nudge (nothing to save -> don't ask)
+local se = { id = "e", messages = {}, cwd = tmp }
+responses = { stop }
+io.write = function() end; io.flush = function() end
+Agent:init({ model = "t", base_url = "x", max_steps = 3, sessions_dir = tmp .. "/s", ephemeral = true }, tmp):run(se, "hello")
+io.write, io.flush = real_write, real_flush
+ok(se.messages[1] and se.messages[1].content:find("Name this session", 1, true) == nil,
+  "ephemeral run omits the titling nudge")
 
 os.execute("rm -rf '" .. tmp .. "'")
 if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end
