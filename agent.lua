@@ -99,12 +99,14 @@ function Agent._tool_names(config)
   end
   local names = { "read", "write", "edit", "bash", "glob", "grep",
     "web_search", "web_fetch", "compact", "skill", "subagent", "ask", "set_title" }
-  if not config.subagent then return names end
-  -- An unattended subagent has no human to answer `ask`, no persisted session to
-  -- title, and must not spawn another subagent -- all three are dropped.
+  -- `subagent`/`ask` need a human, so they're dropped in an unattended --subagent
+  -- run; `set_title` needs a persisted session, so it's dropped in any ephemeral
+  -- run (--subagent or --no-session).
   local out = {}
   for _, n in ipairs(names) do
-    if n ~= "subagent" and n ~= "ask" and n ~= "set_title" then out[#out + 1] = n end
+    local drop = ((n == "subagent" or n == "ask") and config.subagent)
+      or (n == "set_title" and config.ephemeral)
+    if not drop then out[#out + 1] = n end
   end
   return out
 end
@@ -335,7 +337,7 @@ function Agent:run(session, input)
   local content = messages[1].content
   local mark = content:find(AUGMENT_MARK, 1, true)
   local base = mark and content:sub(1, mark - 1) or content
-  local aug = self:_augmentations((not self.config.subagent) and (not session.title or session.title == ""))
+  local aug = self:_augmentations((not self.config.ephemeral) and (not session.title or session.title == ""))
   messages[1].content = (#aug > 0) and (base .. AUGMENT_MARK .. aug) or base
 
   if input then
@@ -477,7 +479,7 @@ function Agent:run(session, input)
           -- Re-add the per-turn augmentations so the steps remaining in this run
           -- still see the ./CLAUDE.md instructions and skills list. Using the
           -- marker keeps the next turn's rebuild idempotent (no duplication).
-          local aug = self:_augmentations((not self.config.subagent) and (not session.title or session.title == ""))
+          local aug = self:_augmentations((not self.config.ephemeral) and (not session.title or session.title == ""))
           if #aug > 0 then compact_msg = compact_msg .. AUGMENT_MARK .. aug end
           local new_messages = {
             { role = "system", content = compact_msg },
