@@ -27,6 +27,30 @@ function HttpProvider._ensure_reasoning(messages)
   return messages
 end
 
+-- Transient failures worth another attempt: a flaky link on a router should not
+-- end the turn. A bad key, malformed request, or unsupported model is not
+-- retried. Curl exits 6/7 (resolve/connect), 28 (timeout), 35 (TLS),
+-- 52 (empty reply), and 56 (reset) are transport-level failures.
+local RETRYABLE_HTTP = { [408] = true, [425] = true, [429] = true, [500] = true, [502] = true, [503] = true, [504] = true }
+local RETRYABLE_CURL = { [6] = true, [7] = true, [28] = true, [35] = true, [52] = true, [56] = true }
+
+function HttpProvider._retryable_http(code)
+  return code ~= nil and RETRYABLE_HTTP[code] == true
+end
+
+function HttpProvider._retryable_curl(code)
+  local n = tonumber(code)
+  return n ~= nil and RETRYABLE_CURL[n] == true
+end
+
+-- Pause between attempts. Lua 5.1 has no timer, so shell out to sleep; a seam so
+-- tests never wait.
+function HttpProvider._sleep(seconds)
+  if seconds and seconds > 0 then
+    os.execute("sleep " .. tostring(seconds) .. " 2>/dev/null")
+  end
+end
+
 function HttpProvider:chat(messages, tools, options)
   options = options or {}
   local body = {
@@ -45,12 +69,30 @@ function HttpProvider:chat(messages, tools, options)
   if options.temperature then body.temperature = options.temperature end
   if options.max_tokens then body.max_tokens = options.max_tokens end
 
-  local url = self._config.base_url:gsub("/+$", "") .. "/chat/completions"
   local body_str = json.encode(body)
+
+  local retries = self._config.request_retries
+  if type(retries) ~= "number" or retries < 0 then retries = 2 end
+  local last_err = "request failed"
+  for attempt = 0, retries do
+    local response, err, retryable = self:_round_trip(body_str, options)
+    if response then return response end
+    last_err = err or last_err
+    if not retryable or attempt == retries then break end
+    -- 1s, 2s, 4s, ... capped at 5s.
+    self._sleep(math.min(2 ^ attempt, 5))
+  end
+  return nil, last_err
+end
+
+-- One full HTTP exchange: write the body, run curl, split the status marker,
+-- capture stderr, and parse. Returns (response) or (nil, error, retryable).
+function HttpProvider:_round_trip(body_str, options)
+  local url = self._config.base_url:gsub("/+$", "") .. "/chat/completions"
 
   local tmpf = os.tmpname()
   local f = io.open(tmpf, "w")
-  if not f then return nil, "cannot create temp file" end
+  if not f then return nil, "cannot create temp file", false end
   f:write(body_str)
   f:close()
 
@@ -73,7 +115,7 @@ function HttpProvider:chat(messages, tools, options)
   if not pf then
     os.remove(tmpf)
     os.remove(errf)
-    return nil, "curl execution failed"
+    return nil, "curl execution failed", true
   end
   local output = pf:read("*a") or ""
   pf:close()
@@ -93,7 +135,8 @@ function HttpProvider:chat(messages, tools, options)
   end
 
   if #output == 0 then
-    return nil, "empty response from API (" .. _curl_detail() .. ")"
+    return nil, "empty response from API (" .. _curl_detail() .. ")",
+      HttpProvider._retryable_curl(curl_exit)
   end
 
   local lines = {}
@@ -106,7 +149,8 @@ function HttpProvider:chat(messages, tools, options)
   -- or empty body. http_code 0 (and no body) means no transaction completed at
   -- all: connection reset (56), empty reply (52), TLS error (35), connect (7).
   if (curl_exit and curl_exit ~= "0") or not http_code or http_code == 0 then
-    return nil, "request failed (HTTP " .. tostring(http_code) .. ", " .. _curl_detail() .. ")"
+    return nil, "request failed (HTTP " .. tostring(http_code) .. ", " .. _curl_detail() .. ")",
+      HttpProvider._retryable_curl(curl_exit)
   end
 
   local success, parsed = pcall(json.decode, raw)
@@ -115,17 +159,20 @@ function HttpProvider:chat(messages, tools, options)
     if not success then
       detail = detail .. " | body: " .. raw:sub(1, 300)
     end
-    return nil, "failed to parse response (HTTP " .. http_code .. ", " .. _curl_detail() .. "): " .. detail
+    -- A 200 with an unparseable body is usually a truncated response from an
+    -- edge proxy; one more attempt is cheap.
+    return nil, "failed to parse response (HTTP " .. http_code .. ", " .. _curl_detail() .. "): " .. detail, true
   end
 
   if http_code ~= 200 then
     local err_msg = parsed and parsed.error and parsed.error.message
-    return nil, "HTTP " .. tostring(http_code) .. (err_msg and ": " .. err_msg or "")
+    return nil, "HTTP " .. tostring(http_code) .. (err_msg and ": " .. err_msg or ""),
+      HttpProvider._retryable_http(http_code)
   end
 
   local choice = parsed.choices and parsed.choices[1]
   if not choice then
-    return nil, "no choices in response"
+    return nil, "no choices in response", false
   end
 
   return {

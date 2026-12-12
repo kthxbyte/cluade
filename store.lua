@@ -44,6 +44,7 @@ function Store.load_config(project_dir)
     max_steps = 100,   -- safety backstop only; loop detection is the real guard
     max_tokens = 131072,
     request_timeout = 600,
+    request_retries = 2,   -- retries after the first attempt for transient failures
     context_limit = 200000,
     compact_threshold = 0.85,
     -- No permissions default here: tools.lua's DEFAULT_PERMISSIONS is the single
