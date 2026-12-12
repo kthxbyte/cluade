@@ -567,6 +567,13 @@ function Agent:run(session, input)
       io.write("\n")
       stopped_reason = "done"
       break
+    elseif response.finish_reason == "length" or response.finish_reason == "max_tokens" then
+      -- The reply was truncated at the output cap. Re-requesting the same
+      -- truncated history only burns tokens, so end the turn and let the user
+      -- decide to continue (max-tokens is terminal, as in dsh).
+      io.write("\n")
+      stopped_reason = "max_tokens"
+      break
     end
 
     local context_limit = self.config.context_limit or 200000
@@ -585,6 +592,9 @@ function Agent:run(session, input)
   elseif stopped_reason == "loop" then
     io.write(c.yellow(
       "\n[stopped: the model appears stuck (repeated the same action or errored repeatedly). send 'continue' to resume.]") .. "\n")
+  elseif stopped_reason == "max_tokens" then
+    io.write(c.yellow(
+      "\n[stopped: the model hit its output token limit; the reply was truncated. send 'continue' to keep going, or raise max_tokens.]") .. "\n")
   end
 
   -- Restore real output and emit only the final answer to stdout (quiet mode).
