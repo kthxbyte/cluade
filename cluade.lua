@@ -69,6 +69,8 @@ local function handle_command(line, config, sessions_dir, session)
       session.messages = loaded.messages or {}
       session.cwd = loaded.cwd or session.cwd
       session.title = loaded.title
+      session.model = loaded.model
+      Store.resolve_model(session, config, nil)
       print(c.cyan("Resumed session " .. id))
     end
     return "continue"
@@ -79,6 +81,7 @@ local function handle_command(line, config, sessions_dir, session)
     session.messages = {}
     session.cwd = new_s.cwd
     session.title = nil
+    session.model = config.model
     print(c.cyan("New session: " .. new_s.id))
     return "continue"
   elseif line:match("^/name%s+(.+)$") then
@@ -91,7 +94,10 @@ local function handle_command(line, config, sessions_dir, session)
     return "continue"
   elseif line:match("^/model%s+(.+)$") then
     local model = line:match("^/model%s+(.+)$")
-    config.model = model
+    local changed = Store.apply_model(session, config, model)
+    if changed and #(session.messages or {}) > 0 and not config.ephemeral then
+      Store.save_session(sessions_dir, session.id, session)
+    end
     print(c.cyan("Model set to: " .. model))
     return "continue"
   end
@@ -253,6 +259,10 @@ else
   -- agent:run saves it at the end of the first run that produced messages.
   session = Store.new_session_data(args.cwd)
 end
+
+-- Resolve the model: a session's recorded choice wins over the config default on
+-- resume; an explicit --model overrides it and logs the switch in history.
+Store.resolve_model(session, config, args.model)
 
 -- Point "last session" only at a persisted (content-bearing) session: a resumed
 -- or continued session already has messages; a brand-new one gets the pointer
