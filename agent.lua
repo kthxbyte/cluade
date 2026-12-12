@@ -308,6 +308,44 @@ function Agent:_read_instructions()
   return table.concat(parts, "\n\n")
 end
 
+-- Run one git subcommand in `dir`, returning trimmed stdout ("" on failure).
+function Agent._git(dir, args)
+  local f = io.popen("git -C '" .. dir:gsub("'", "'\\''") .. "' " .. args .. " 2>/dev/null")
+  if not f then return "" end
+  local out = f:read("*a") or ""
+  f:close()
+  return (out:gsub("%s+$", ""))
+end
+
+-- Cheap, current session facts for the runtime-context reminder. Deterministic
+-- seams (`_abspath`, `_has_git`, `_git`) keep it testable; date is day-granular
+-- so an ordinary turn does not churn the prefix.
+function Agent._runtime_body(cwd, model)
+  local dir = Agent._abspath(cwd)
+  local lines = { "Working directory: " .. dir, "Date: " .. os.date("%Y-%m-%d") }
+  if model and #model > 0 then lines[#lines + 1] = "Model: " .. model end
+  if Agent._has_git(dir) then
+    local branch = Agent._git(dir, "rev-parse --abbrev-ref HEAD")
+    if branch ~= "" and branch ~= "HEAD" then
+      local dirty = Agent._git(dir, "status --porcelain")
+      lines[#lines + 1] = "Git: on branch " .. branch
+        .. (#dirty > 0 and " (uncommitted changes)" or " (clean)")
+    end
+  end
+  return table.concat(lines, "\n")
+end
+
+-- Wrap the facts as a user-role <system-reminder>. A later snapshot says it
+-- replaces earlier ones, so the old reminder can stay in history without
+-- rewriting the prefix (KV-cache friendly).
+function Agent._runtime_message(body, had_previous)
+  local intro = had_previous
+    and "The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries."
+    or "The following information describes your current session:"
+  local escaped = body:gsub("</system%-reminder%s*>", "<\\/system-reminder>")
+  return "<system-reminder>\n" .. intro .. "\n\n" .. escaped .. "\n</system-reminder>"
+end
+
 function Agent:run(session, input)
   local provider = require("provider")
   local HttpProvider = provider
@@ -350,6 +388,19 @@ function Agent:run(session, input)
 
   if input then
     messages[#messages + 1] = { role = "user", content = input }
+  end
+
+  -- Runtime context: current cheap facts, emitted only when they differ from the
+  -- last snapshot so an unchanged turn leaves the prefix untouched.
+  if self.config.runtime_context ~= false then
+    local body = Agent._runtime_body(self.cwd, self.config.model)
+    if body and #body > 0 and body ~= session.runtime_context then
+      messages[#messages + 1] = {
+        role = "user",
+        content = Agent._runtime_message(body, session.runtime_context ~= nil),
+      }
+      session.runtime_context = body
+    end
   end
 
   local tool_names = Agent._tool_names(self.config)
@@ -495,6 +546,9 @@ function Agent:run(session, input)
           new_messages[#new_messages + 1] = messages[#messages - 1]
           new_messages[#new_messages + 1] = messages[#messages]
           messages = new_messages
+          -- The retained reminder was just dropped from history; re-emit it on
+          -- the next run so the model does not lose the session facts.
+          session.runtime_context = nil
           io.write(c.step("[Compacted: context freed for next task]") .. "\n")
         end
 
