@@ -2,6 +2,51 @@ local json = require("vendor.json")
 
 local Store = {}
 
+-- Heal a replayed history: every assistant tool_call needs a matching
+-- role="tool" result or the API rejects the request and the model is left with
+-- an action it started but never saw finish. Insert a synthetic error result for
+-- any unanswered call. Idempotent. Lives here (Store requires only json) so both
+-- session load and the agent can share one definition.
+function Store.repair_tool_history(messages)
+  local out = {}
+  local i = 1
+  while i <= #messages do
+    local m = messages[i]
+    out[#out + 1] = m
+    local calls = (m.role == "assistant") and m.tool_calls
+    if type(calls) == "table" and #calls > 0 then
+      local wanted = {}
+      for _, tc in ipairs(calls) do
+        if tc.id then wanted[#wanted + 1] = tc.id end
+      end
+      local seen = {}
+      local j = i + 1
+      while j <= #messages and messages[j].role == "tool" do
+        out[#out + 1] = messages[j]
+        if messages[j].tool_call_id then seen[messages[j].tool_call_id] = true end
+        j = j + 1
+      end
+      for _, id in ipairs(wanted) do
+        if not seen[id] then
+          out[#out + 1] = {
+            role = "tool",
+            tool_call_id = id,
+            content = json.encode({
+              status = "error",
+              error = "tool call was interrupted before a result was recorded; "
+                .. "its outcome is unknown. Verify external state before retrying.",
+            }),
+          }
+        end
+      end
+      i = j
+    else
+      i = i + 1
+    end
+  end
+  return out
+end
+
 local function _mkdir(path)
   os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
 end
@@ -14,12 +59,26 @@ local function _read_file(path)
   return content
 end
 
+-- Write via a sibling temp file and rename, so a crash mid-write leaves the old
+-- file intact instead of a truncated one. Same-directory temp keeps the rename
+-- on one filesystem (atomic) rather than crossing into /tmp.
 local function _write_file(path, content)
-  _mkdir(path:match("^(.*)/"))
-  local f = io.open(path, "w")
+  local dir = path:match("^(.*)/")
+  if dir then _mkdir(dir) end
+  local tmp = path .. ".tmp." .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
+  local f = io.open(tmp, "w")
   if not f then return nil, "cannot write " .. path end
-  f:write(content)
+  local wrote, werr = f:write(content)
   f:close()
+  if not wrote then
+    os.remove(tmp)
+    return nil, tostring(werr or ("cannot write " .. path))
+  end
+  local renamed, rerr = os.rename(tmp, path)
+  if not renamed then
+    os.remove(tmp)
+    return nil, tostring(rerr or ("cannot write " .. path))
+  end
   return true
 end
 
@@ -100,6 +159,10 @@ function Store.load_session(sessions_dir, id)
   if not raw then return nil, "session not found: " .. id end
   local ok, parsed = pcall(json.decode, raw)
   if not ok then return nil, "corrupt session: " .. parsed end
+  -- Heal an interrupted write's orphan tool calls before the session is replayed.
+  if type(parsed.messages) == "table" then
+    parsed.messages = Store.repair_tool_history(parsed.messages)
+  end
   return parsed
 end
 
