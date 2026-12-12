@@ -10,6 +10,51 @@ local Agent = {}
 -- command to a prompt. Only applies to an allowed bash call; never downgrades
 -- deny, never touches a tool already set to ask, never gates non-bash tools.
 -- Returns: effective_permission, flag_reason (reason is nil unless escalated).
+-- Heal a replayed history: every assistant tool_call must have a matching
+-- role="tool" result, or the API rejects the request and the model is left with
+-- an action it started but never saw finish. Insert a synthetic error result for
+-- any unanswered call (mirrors the DeepSeek harness's ToolCallRecovery). Safe to
+-- apply to an already-complete history. Returns a new shallow-copied list.
+function Agent.repair_tool_history(messages)
+  local out = {}
+  local i = 1
+  while i <= #messages do
+    local m = messages[i]
+    out[#out + 1] = m
+    local calls = (m.role == "assistant") and m.tool_calls
+    if type(calls) == "table" and #calls > 0 then
+      local wanted = {}
+      for _, tc in ipairs(calls) do
+        if tc.id then wanted[#wanted + 1] = tc.id end
+      end
+      local seen = {}
+      local j = i + 1
+      while j <= #messages and messages[j].role == "tool" do
+        out[#out + 1] = messages[j]
+        if messages[j].tool_call_id then seen[messages[j].tool_call_id] = true end
+        j = j + 1
+      end
+      for _, id in ipairs(wanted) do
+        if not seen[id] then
+          out[#out + 1] = {
+            role = "tool",
+            tool_call_id = id,
+            content = json.encode({
+              status = "error",
+              error = "tool call was interrupted before a result was recorded; "
+                .. "its outcome is unknown. Verify external state before retrying.",
+            }),
+          }
+        end
+      end
+      i = j
+    else
+      i = i + 1
+    end
+  end
+  return out
+end
+
 -- Render a tool call for --show-tools-json: "<name> <raw arguments>". The
 -- arguments string is shown verbatim (it's the JSON the model emitted), so a
 -- malformed or oddly-shaped payload is visible before cluade parses it.
@@ -330,6 +375,10 @@ function Agent:run(session, input)
     messages[1] = { role = "system", content = self.config.system_prompt or SYSTEM_PROMPT }
   end
 
+  -- Heal any orphan tool_calls a prior interrupted write left in the history
+  -- before the provider replays it.
+  messages = Agent.repair_tool_history(messages)
+
   -- Rebuild the system message fresh: keep its persistent base (everything
   -- before the marker, i.e. SYSTEM_PROMPT or a compaction summary) and re-add
   -- the per-turn augmentations. Appending unconditionally would duplicate the
@@ -544,6 +593,10 @@ function Agent:run(session, input)
     if last_content then _real_write(last_content .. "\n") end
   end
 
+  -- Repair once more before persisting: a run that ends between appending an
+  -- assistant tool_calls message and recording its results must not leave an
+  -- orphan on disk for the next resume to replay.
+  messages = Agent.repair_tool_history(messages)
   local new_messages = {}
   for _, m in ipairs(messages) do
     new_messages[#new_messages + 1] = m
