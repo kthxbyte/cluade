@@ -342,6 +342,43 @@ local function _run(cmd)
   return output, ok[3]  -- exit code
 end
 
+-- Output beyond this many bytes is spilled to a file and the tool result keeps
+-- only the head and tail, so a verbose command cannot flood the context.
+local BASH_SPILL_THRESHOLD = 8192
+local BASH_PREVIEW_HALF = 4096
+
+-- Write the full output under <cwd>/.cluade/spill and return its
+-- workspace-relative path (readable by the read tool), or nil when the
+-- workspace is not writable. The directory ignores itself so a spill never
+-- pollutes the user's git status.
+local function _spill_output(cwd, raw)
+  local dir = cwd .. "/.cluade/spill"
+  os.execute("mkdir -p " .. _shell_escape(dir) .. " 2>/dev/null")
+  local gi_path = dir .. "/.gitignore"
+  local gi = io.open(gi_path, "r")
+  if gi then
+    gi:close()
+  else
+    local g = io.open(gi_path, "w")
+    if g then g:write("*\n"); g:close() end
+  end
+  local stamp = os.date("!%Y%m%dT%H%M%SZ")
+  local name = stamp .. ".log"
+  local n = 1
+  while true do
+    local probe = io.open(dir .. "/" .. name, "r")
+    if not probe then break end
+    probe:close()
+    name = stamp .. "-" .. n .. ".log"
+    n = n + 1
+  end
+  local f = io.open(dir .. "/" .. name, "w")
+  if not f then return nil end
+  f:write(raw)
+  f:close()
+  return ".cluade/spill/" .. name
+end
+
 local function _token_estimate(text)
   return math.floor(#text / 3.5)
 end
@@ -419,7 +456,21 @@ function Tools.execute_bash(cwd, params)
   local workdir = params.workdir or cwd
   local cmd = "cd " .. _shell_escape(workdir) .. " && " .. command
   local output, exit_code = _run(cmd)
-  local result = output
+  local result = output or ""
+  if #result > BASH_SPILL_THRESHOLD then
+    local spill = _spill_output(cwd, result)
+    if spill then
+      local omitted = #result - 2 * BASH_PREVIEW_HALF
+      result = result:sub(1, BASH_PREVIEW_HALF)
+        .. "\n[... " .. omitted .. " bytes omitted; full output saved to "
+        .. spill .. "; read it with the read tool]\n"
+        .. result:sub(-BASH_PREVIEW_HALF)
+    else
+      result = result:sub(1, BASH_PREVIEW_HALF)
+        .. "\n[... output truncated; workspace is not writable for a spill]\n"
+        .. result:sub(-BASH_PREVIEW_HALF)
+    end
+  end
   if exit_code and exit_code ~= 0 then
     result = result .. "\n[exit code: " .. exit_code .. "]"
   end
