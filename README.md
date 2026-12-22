@@ -594,7 +594,7 @@ To add a **new skill**:
 2. **web_search parsing** — scrapes DuckDuckGo HTML; brittle against markup changes.
 3. **No streaming** — responses received in full; no progressive output.
 4. **Token estimation** — `#text / 3.5` is inaccurate for non-English or code-heavy content.
-5. **glob with `**`** — collapses the trailing segment to a `find -name` glob; intermediate path structure in the pattern (e.g. `a/**/b/*.lua`) is not enforced, only the final name and the search root.
+5. **glob with `**`** — collapses the trailing segment to a `find -name` glob; intermediate path structure in the pattern (e.g. `a/**/b/*.lua`) is not enforced, only the final name and the search root. The pattern is passed to `find` as a quoted argument (never expanded by the shell), so a wildcard in a directory component of a non-recursive pattern is rejected with an error — use `**` instead.
 6. **No multi-modal** — text-only; no image/file upload.
 7. **Session-only history** — arrow-key history is not persisted across sessions.
 8. **ASCII cursor positioning** — byte-based, not Unicode-aware; acceptable for CLI environment.

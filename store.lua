@@ -87,8 +87,12 @@ function Store.resolve_model(session, config, explicit_model)
   end
 end
 
+local function _sh_escape(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
 local function _mkdir(path)
-  os.execute('mkdir -p "' .. path .. '" 2>/dev/null')
+  os.execute("mkdir -p " .. _sh_escape(path) .. " 2>/dev/null")
 end
 
 local function _read_file(path)
@@ -214,7 +218,7 @@ function Store.save_session(sessions_dir, id, data)
 end
 
 function Store.list_sessions(sessions_dir)
-  local cmd = 'ls -t "' .. sessions_dir .. '"/*.json 2>/dev/null'
+  local cmd = 'ls -t ' .. _sh_escape(sessions_dir) .. '/*.json 2>/dev/null'
   local f = io.popen(cmd)
   if not f then return {} end
   local sessions = {}

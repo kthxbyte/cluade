@@ -4,6 +4,13 @@ local CHROME_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, li
 
 local Tools = {}
 
+-- Single-quote a value for /bin/sh so model-supplied text (paths, patterns,
+-- includes) reaches the command as one literal word and is never parsed as
+-- shell syntax. Everything that interpolates a param into a command uses this.
+local function _shell_escape(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
 local function _parse_frontmatter(content)
   local fm = {}
   local body = content
@@ -31,7 +38,7 @@ local function _scan_skills()
   local dirs = { home .. "/.cluade/skills", "./.cluade/skills" }
   local skills = {}
   for _, dir in ipairs(dirs) do
-    local f = io.popen('ls -1 "' .. dir .. '" 2>/dev/null')
+    local f = io.popen('ls -1 ' .. _shell_escape(dir) .. ' 2>/dev/null')
     if f then
       for entry in f:lines() do
         local skill_dir = dir .. "/" .. entry
@@ -322,16 +329,12 @@ end
 
 local function _write_file(path, content)
   local dir = path:match("^(.*)/")
-  if dir then os.execute('mkdir -p "' .. dir .. '" 2>/dev/null') end
+  if dir then os.execute('mkdir -p ' .. _shell_escape(dir) .. ' 2>/dev/null') end
   local f, err = io.open(path, "w")
   if not f then return nil, err end
   f:write(content)
   f:close()
   return true
-end
-
-local function _shell_escape(s)
-  return "'" .. s:gsub("'", "'\\''") .. "'"
 end
 
 local function _run(cmd)
@@ -487,18 +490,28 @@ function Tools.execute_glob(cwd, params)
     if not base:match("^/") then base = cwd .. "/" .. base end
     pattern = base .. "/" .. pattern
   end
-  local cmd
+  -- Everything goes through find with the search root and the name glob passed
+  -- as quoted arguments, so the pattern never reaches the shell as syntax.
+  local dir, name
   if recursive then
     -- Search from the directory portion BEFORE the first wildcard, matching the
     -- trailing filename glob at any depth. ** collapses to * for find -name.
-    local fbase = pattern:match("^(.-)%*")
-    fbase = (fbase and fbase:gsub("/+$", "")) or cwd
-    if fbase == "" then fbase = "/" end
-    local name = pattern:match("([^/]*)$"):gsub("%*%*", "*")
-    cmd = 'find "' .. fbase .. '" -name "' .. name .. '" 2>/dev/null | head -100'
+    dir = pattern:match("^(.-)%*")
+    dir = (dir and dir:gsub("/+$", "")) or cwd
+    if dir == "" then dir = "/" end
+    name = pattern:match("([^/]*)$"):gsub("%*%*", "*")
   else
-    cmd = 'ls -d ' .. pattern .. ' 2>/dev/null | head -100'
+    dir = pattern:match("^(.*)/[^/]*$") or "."
+    name = pattern:match("([^/]*)$")
   end
+  -- A wildcard in the directory part cannot be a find root; ask for ** instead
+  -- of re-introducing shell glob expansion.
+  if dir:find("[%*%?%[]") then
+    return ({ status = "error",
+      error = "glob: a wildcard in a directory component is not supported; use ** to match any depth" }), 0
+  end
+  local cmd = 'find ' .. _shell_escape(dir) .. (recursive and "" or " -maxdepth 1")
+    .. ' -name ' .. _shell_escape(name) .. ' 2>/dev/null | head -100'
   local output = _run(cmd)
   local result = (output and #output > 0) and output or "(no matches)"
   return ({ status = "ok", output = result }), _token_estimate(result)
@@ -508,7 +521,7 @@ function Tools.execute_grep(cwd, params)
   local pattern = params.pattern
   local search_path = params.path or cwd
   if not search_path:match("^/") then search_path = cwd .. "/" .. search_path end
-  local include = params.include and ('--include="' .. params.include .. '"') or ""
+  local include = params.include and ('--include=' .. _shell_escape(params.include)) or ""
   local cmd = 'grep -rn ' .. include .. ' ' .. _shell_escape(pattern) .. ' ' .. _shell_escape(search_path) .. ' 2>/dev/null | head -100'
   local output = _run(cmd)
   local result = (output and #output > 0) and output or "(no matches)"
