@@ -250,8 +250,17 @@ Each step (the on-screen counter is a plain `[step N]`, not `N/M`):
 2. If tool_calls: for each, check permission, prompt user if `ask`, execute, append result, and feed the call's normalized signature + error status to the loop detector (§4.5).
 3. After the step's tool calls, consult the loop detector — it may inject a warning to the model or stop the turn.
 4. If `finish_reason == "stop"` — break.
-5. At 85% context threshold: nudge LLM to call `compact(summary)` to free context.
+5. At 85% context threshold: prune old tool results (below), then nudge LLM to call `compact(summary)` to free context.
 6. Persist session after each run.
+
+**Old tool-result pruner.** The deterministic, model-free first line of defense for a
+filling context: when the step's estimate crosses `context_limit * compact_threshold`,
+`Agent.prune_tool_results(messages)` shrinks every `role="tool"` entry over `Agent.PRUNE_THRESHOLD`
+(8192 bytes) to its first `PRUNE_HEAD` (4096) + `PRUNE_MARK` (`\n\n[... tool result middle pruned ...]\n\n`)
++ last `PRUNE_TAIL` (1024) bytes. For the JSON result envelope the cut goes inside the `output`
+field and the envelope is re-encoded, so the message stays valid JSON; non-JSON content is cut raw.
+The marker makes a repeat pass a no-op. The count is printed (`[pruned N old tool results: context
+now ~M tokens]`) and the estimate recomputed before the "consider compacting" nudge is decided.
 
 The loop runs until the model finishes (`stop`), the loop detector halts it, or
 the `config.max_steps` **safety backstop** is reached (default 100 — a defense-in-depth
@@ -413,6 +422,7 @@ wrap it in `extra_body` (that key does nothing).
 1. **Definitions** — OpenAI function-calling schemas.
 2. **Permissions** — mutable per-tool level (`allow`/`ask`/`deny`).
 3. **Executors** — actual tool implementations.
+4. **Post-execute cap** — `Tools.execute` runs one guard over every executor's `output` except `read` (which has its own window caps). Above `Tools.SPILL_THRESHOLD` (8192 bytes) `Tools.cap_output` writes the full text to `<cwd>/.cluade/spill/<UTC stamp>.log` via `Tools.spill`, and the inline result keeps only head (4096) + a `[... N bytes omitted; full output saved to .cluade/spill/....log; read it with the read tool]` pointer + tail (1024). The spill directory drops its own `.gitignore` so spills never dirty `git status`; when the workspace is not writable the output is cut to head+tail with a `[... output truncated; workspace is not writable for a spill]` marker instead. Spilling also re-estimates the token count of the returned result.
 
 ### 6.2 Tool Catalog (11 tools)
 
@@ -437,7 +447,7 @@ wrap it in `extra_body` (that key does nothing).
 
 **`edit`**: Reads file, finds `oldString` (plain match). If `replaceAll=true`, does `gsub` with pattern-escaped old string. Otherwise requires exactly one match. Overwrites file.
 
-**`bash`**: `cd <workdir> && <command>`, captures stdout+stderr, appends `[exit code: N]` on non-zero exit. `timeout` (seconds) bounds the command — default 120, clamped to 1–3600 — and is applied by wrapping the command in busybox `timeout N sh -c '<cmd>'`, since a blocking `io.popen` from Lua 5.1 has no other way out: without it a hung command wedges the whole agent. A command killed by that wrapper reports `[timed out after Ns]` instead of `[exit code: 124]`. On a host with no `timeout` binary the command runs unwrapped (unbounded) rather than failing.
+**`bash`**: `cd <workdir> && <command>`, captures stdout+stderr, appends `[exit code: N]` on non-zero exit. `timeout` (seconds) bounds the command — default 120, clamped to 1–3600 — and is applied by wrapping the command in busybox `timeout N sh -c '<cmd>'`, since a blocking `io.popen` from Lua 5.1 has no other way out: without it a hung command wedges the whole agent. A command killed by that wrapper reports `[timed out after Ns]` instead of `[exit code: 124]`. On a host with no `timeout` binary the command runs unwrapped (unbounded) rather than failing. Output size is no longer bash's own business: like every tool but `read`, an oversized result goes through the shared spill (§6.1 item 4).
 
 **`glob`**: A relative `pattern` resolves against `path` (default cwd); an absolute pattern is used as-is. Detects `**` for recursive mode — searches from the directory before the first wildcard with `find -name <trailing glob>` (matching at any depth). Otherwise uses `ls -d`. Capped at 100 results.
 

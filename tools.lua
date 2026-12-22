@@ -557,16 +557,21 @@ local function _http_get(url, timeout)
 end
 Tools._http_get = _http_get
 
--- Output beyond this many bytes is spilled to a file and the tool result keeps
--- only the head and tail, so a verbose command cannot flood the context.
-local BASH_SPILL_THRESHOLD = 8192
-local BASH_PREVIEW_HALF = 4096
+-- Output beyond SPILL_THRESHOLD is spilled to a file and the inline result
+-- keeps only head + tail, so a verbose result cannot flood the context. Applied
+-- by Tools.execute to every tool except read (which has its own window caps).
+local SPILL_THRESHOLD = 8192
+local SPILL_HEAD = 4096
+local SPILL_TAIL = 1024
+Tools.SPILL_THRESHOLD = SPILL_THRESHOLD
+Tools.SPILL_HEAD = SPILL_HEAD
+Tools.SPILL_TAIL = SPILL_TAIL
 
 -- Write the full output under <cwd>/.cluade/spill and return its
 -- workspace-relative path (readable by the read tool), or nil when the
 -- workspace is not writable. The directory ignores itself so a spill never
 -- pollutes the user's git status.
-local function _spill_output(cwd, raw)
+function Tools.spill(cwd, raw)
   local dir = cwd .. "/.cluade/spill"
   os.execute("mkdir -p " .. _shell_escape(dir) .. " 2>/dev/null")
   local gi_path = dir .. "/.gitignore"
@@ -592,6 +597,25 @@ local function _spill_output(cwd, raw)
   f:write(raw)
   f:close()
   return ".cluade/spill/" .. name
+end
+
+-- Bound a tool result: over SPILL_THRESHOLD the full text is spilled and only
+-- head+tail plus a pointer stay inline. Returns text, capped.
+function Tools.cap_output(cwd, text)
+  if type(text) ~= "string" or #text <= SPILL_THRESHOLD then return text, false end
+  local spill = Tools.spill(cwd, text)
+  local omitted = #text - SPILL_HEAD - SPILL_TAIL
+  local head = text:sub(1, SPILL_HEAD)
+  local tail = text:sub(-SPILL_TAIL)
+  if spill then
+    return head
+      .. "\n[... " .. omitted .. " bytes omitted; full output saved to "
+      .. spill .. "; read it with the read tool]\n"
+      .. tail, true
+  end
+  return head
+    .. "\n[... output truncated; workspace is not writable for a spill]\n"
+    .. tail, true
 end
 
 local function _token_estimate(text)
@@ -677,21 +701,6 @@ function Tools.execute_bash(cwd, params)
   end
   local output, exit_code = _run(cmd)
   local result = output or ""
-  -- (the task-3 shared spill replaces this block in the next task)
-  if #result > BASH_SPILL_THRESHOLD then
-    local spill = _spill_output(cwd, result)
-    if spill then
-      local omitted = #result - 2 * BASH_PREVIEW_HALF
-      result = result:sub(1, BASH_PREVIEW_HALF)
-        .. "\n[... " .. omitted .. " bytes omitted; full output saved to "
-        .. spill .. "; read it with the read tool]\n"
-        .. result:sub(-BASH_PREVIEW_HALF)
-    else
-      result = result:sub(1, BASH_PREVIEW_HALF)
-        .. "\n[... output truncated; workspace is not writable for a spill]\n"
-        .. result:sub(-BASH_PREVIEW_HALF)
-    end
-  end
   if exit_code == 124 then
     result = result .. "\n[timed out after " .. timeout .. "s]"
   elseif exit_code and exit_code ~= 0 then
@@ -996,6 +1005,11 @@ function Tools.execute(cwd, name, params)
   local ok, result, tokens = pcall(executor, cwd, params)
   if not ok then
     return ({ status = "error", error = tostring(result) }), 0
+  end
+  if type(result) == "table" and type(result.output) == "string" and name ~= "read" then
+    local capped
+    result.output, capped = Tools.cap_output(cwd, result.output)
+    if capped then tokens = _token_estimate(result.output) end
   end
   return result, tokens or 0
 end

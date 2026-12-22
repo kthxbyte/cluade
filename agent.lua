@@ -14,6 +14,47 @@ local Agent = {}
 -- its first run, not only on the next replay.
 Agent.repair_tool_history = Store.repair_tool_history
 
+-- Old tool results are the cheapest context to give back: when the context is
+-- over its threshold every role="tool" history entry over PRUNE_THRESHOLD keeps
+-- its head and tail, deterministically, with no model call. When the entry is
+-- the JSON result envelope the cut goes on `output` so the message stays valid
+-- JSON. The marker makes a second pass a no-op.
+Agent.PRUNE_THRESHOLD = 8192
+Agent.PRUNE_HEAD = 4096
+Agent.PRUNE_TAIL = 1024
+Agent.PRUNE_MARK = "\n\n[... tool result middle pruned ...]\n\n"
+
+local function _prune_text(text)
+  if type(text) ~= "string" or #text <= Agent.PRUNE_THRESHOLD then return text, false end
+  if text:find(Agent.PRUNE_MARK, 1, true) then return text, false end
+  return text:sub(1, Agent.PRUNE_HEAD) .. Agent.PRUNE_MARK .. text:sub(-Agent.PRUNE_TAIL), true
+end
+
+function Agent.prune_tool_results(messages)
+  local pruned = 0
+  for _, m in ipairs(messages) do
+    if m.role == "tool" and type(m.content) == "string"
+      and #m.content > Agent.PRUNE_THRESHOLD then
+      local ok, parsed = pcall(json.decode, m.content)
+      if ok and type(parsed) == "table" and type(parsed.output) == "string" then
+        local cut, did = _prune_text(parsed.output)
+        if did then
+          parsed.output = cut
+          m.content = json.encode(parsed)
+          pruned = pruned + 1
+        end
+      else
+        local cut, did = _prune_text(m.content)
+        if did then
+          m.content = cut
+          pruned = pruned + 1
+        end
+      end
+    end
+  end
+  return pruned
+end
+
 -- Render a tool call for --show-tools-json: "<name> <raw arguments>". The
 -- arguments string is shown verbatim (it's the JSON the model emitted), so a
 -- malformed or oddly-shaped payload is visible before cluade parses it.
@@ -606,8 +647,16 @@ function Agent:run(session, input)
     local threshold = self.config.compact_threshold or 0.85
     local est = last_prompt_tokens or _estimate_total()
     if est > context_limit * threshold then
-      io.write(string.format("\n" .. c.step("[context at %d%% (%d/%d). Consider compacting.]") .. "\n",
-        math.floor(est / context_limit * 100), est, context_limit))
+      local pruned = Agent.prune_tool_results(messages)
+      if pruned > 0 then
+        est = _estimate_total()
+        io.write(c.step(string.format(
+          "[pruned %d old tool results: context now ~%d tokens]", pruned, est)) .. "\n")
+      end
+      if est > context_limit * threshold then
+        io.write(string.format("\n" .. c.step("[context at %d%% (%d/%d). Consider compacting.]") .. "\n",
+          math.floor(est / context_limit * 100), est, context_limit))
+      end
     end
   end
 
