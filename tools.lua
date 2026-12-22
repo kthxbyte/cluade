@@ -128,6 +128,8 @@ DEFS.read = {
       type = "object",
       properties = {
         filePath = { type = "string", description = "Absolute path to the file" },
+        offset = { type = "number", description = "1-based line to start at (default 1)" },
+        limit = { type = "number", description = "Maximum lines to return (default 500, max 2000)" },
       },
       required = { "filePath" },
     },
@@ -346,6 +348,65 @@ local function _read_file(path)
   return content
 end
 
+-- === read window ===
+-- A read returns at most READ_DEFAULT_LINES lines (limit capped at
+-- READ_MAX_LINES), at most READ_MAX_BYTES bytes, and cuts any line past
+-- READ_MAX_LINE_CHARS. The footer tells the model the range and the offset to
+-- continue from. The file is streamed: only the window is kept in RAM.
+local READ_DEFAULT_LINES = 500
+local READ_MAX_LINES = 2000
+local READ_MAX_BYTES = 32000
+local READ_MAX_LINE_CHARS = 2000
+Tools.READ_DEFAULT_LINES = READ_DEFAULT_LINES
+Tools.READ_MAX_LINES = READ_MAX_LINES
+Tools.READ_MAX_BYTES = READ_MAX_BYTES
+Tools.READ_MAX_LINE_CHARS = READ_MAX_LINE_CHARS
+
+local function _read_window(path, offset, limit)
+  local f, err = io.open(path, "r")
+  if not f then return nil, err end
+  local lines = {}
+  local total, kept, bytes, capped, last = 0, 0, 0, false, offset - 1
+  for line in f:lines() do
+    total = total + 1
+    if not capped and total >= offset and kept < limit then
+      local text = line
+      if #text > READ_MAX_LINE_CHARS then
+        text = text:sub(1, READ_MAX_LINE_CHARS)
+          .. "... (line truncated to " .. READ_MAX_LINE_CHARS .. " chars)"
+      end
+      local numbered = total .. ": " .. text
+      if kept > 0 and bytes + #numbered + 1 > READ_MAX_BYTES then
+        capped = true
+      else
+        kept = kept + 1
+        bytes = bytes + #numbered + 1
+        last = total
+        lines[#lines + 1] = numbered
+      end
+    end
+  end
+  f:close()
+  if total == 0 then
+    return "(End of file - total 0 lines)"
+  end
+  if offset > total then
+    return nil, string.format('offset %d is out of range for "%s" (%d lines)', offset, path, total)
+  end
+  local footer
+  if capped then
+    footer = string.format("(Output capped. Showing lines %d-%d. Use offset=%d to continue.)",
+      offset, last, last + 1)
+  elseif last < total then
+    footer = string.format("(Showing lines %d-%d of %d. Use offset=%d to continue.)",
+      offset, last, total, last + 1)
+  else
+    footer = string.format("(End of file - total %d lines)", total)
+  end
+  return table.concat(lines, "\n") .. "\n\n" .. footer
+end
+Tools._read_window = _read_window
+
 local function _write_file(path, content)
   local dir = path:match("^(.*)/")
   if dir then os.execute('mkdir -p ' .. _shell_escape(dir) .. ' 2>/dev/null') end
@@ -516,18 +577,16 @@ end
 function Tools.execute_read(cwd, params)
   local path = params.filePath
   if not path:match("^/") then path = cwd .. "/" .. path end
-  local content, err = _read_file(path)
-  if not content then
+  local offset = tonumber(params.offset) or 1
+  local limit = tonumber(params.limit) or READ_DEFAULT_LINES
+  if offset < 1 then offset = 1 end
+  if limit < 1 then limit = READ_DEFAULT_LINES end
+  if limit > READ_MAX_LINES then limit = READ_MAX_LINES end
+  local text, err = _read_window(path, offset, limit)
+  if not text then
     return ({ status = "error", error = tostring(err) }), _token_estimate(tostring(err))
   end
-  local lines = {}
-  for line in content:gmatch("[^\n]*\n?") do
-    if #line > 0 then
-      lines[#lines + 1] = #lines + 1 .. ": " .. line:gsub("\n$", "")
-    end
-  end
-  local result = table.concat(lines, "\n")
-  return ({ status = "ok", output = result }), _token_estimate(result)
+  return ({ status = "ok", output = text }), _token_estimate(text)
 end
 
 function Tools.execute_write(cwd, params)

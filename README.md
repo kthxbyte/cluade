@@ -418,7 +418,7 @@ wrap it in `extra_body` (that key does nothing).
 
 | Tool | Description | Required Params | Optional Params |
 |------|-------------|-----------------|-----------------|
-| `read` | Read file, return with line numbers | `filePath` | — |
+| `read` | Read file, return with line numbers | `filePath` | `offset`, `limit` |
 | `write` | Create/overwrite file | `filePath`, `content` | — |
 | `edit` | Exact string replacement in file | `filePath`, `oldString`, `newString` | `replaceAll` (bool) |
 | `bash` | Execute shell command | `command` | `workdir` |
@@ -431,7 +431,7 @@ wrap it in `extra_body` (that key does nothing).
 
 ### 6.3 Executor Details
 
-**`read`**: Opens file, prefixes each line with `N: `, returns as string. Includes line numbers for precise `edit` targets.
+**`read`**: Streams the file line by line and returns a window of it, each line prefixed with `N: ` (line numbers for precise `edit` targets). `offset` (1-based, default 1) picks the first line; `limit` defaults to 500 and is clamped to 2000. The window also stops early at 32 KB, and any line longer than 2000 chars is cut and marked `... (line truncated to 2000 chars)`, so a minified bundle or a huge log cannot flood the context. A footer reports the range and how to continue: `(Showing lines 1-500 of 2000. Use offset=501 to continue.)`, `(Output capped. Showing lines 1-63. Use offset=64 to continue.)` when the byte cap stops it, or `(End of file - total 2000 lines)` at the end (an empty file yields `(End of file - total 0 lines)`). An `offset` past EOF is an error naming the offset and the line count.
 
 **`write`**: Creates parent directories, writes content. Returns `"wrote <path>"`.
 
