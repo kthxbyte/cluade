@@ -415,6 +415,118 @@ function Agent._runtime_message(body, had_previous)
   return "<system-reminder>\n" .. intro .. "\n\n" .. escaped .. "\n</system-reminder>"
 end
 
+-- === history compaction ===
+-- Automatic compaction: the oldest span is summarized by the model in a separate
+-- request and replaced by a system checkpoint; the newest tail is retained
+-- verbatim. Deterministic seams (_retain_start, _span_for_summary) keep it
+-- testable without a provider.
+Agent.COMPACT_PREAMBLE = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint."
+Agent.COMPACT_SYSTEM_PROMPT = table.concat({
+  "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.",
+  "- Current progress and key decisions made",
+  "- Important context, constraints, or user preferences",
+  "- What remains to be done (clear next steps)",
+  "- Any critical data, examples, or references needed to continue",
+  "Be concise, structured, and focused on helping the next LLM seamlessly continue the work.",
+  "- Output only the checkpoint text: do not call any tool.",
+  "- If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.",
+}, "\n")
+
+local function _msg_tokens(m)
+  return math.floor(#json.encode(m) / 3.5)
+end
+Agent._msg_tokens = _msg_tokens
+
+function Agent._messages_tokens(messages)
+  local total = 0
+  for _, m in ipairs(messages) do total = total + _msg_tokens(m) end
+  return total
+end
+
+-- Index of the first message to keep verbatim so the tail fits in
+-- `retain_tokens`. Never leaves a role="tool" message without the assistant
+-- tool_calls that produced it: a cut on a tool result moves back to that call.
+function Agent._retain_start(messages, retain_tokens)
+  local i = #messages
+  local acc = 0
+  while i > 1 and acc + _msg_tokens(messages[i]) <= retain_tokens do
+    acc = acc + _msg_tokens(messages[i])
+    i = i - 1
+  end
+  local start = i + 1
+  if start > #messages then start = #messages end
+  while start > 2 and messages[start].role == "tool" do
+    start = start - 1
+  end
+  return start
+end
+
+-- Serialize the span for the summarizer within `budget_chars`, newest messages
+-- first, capping any single message, and noting how many were left out. Keeps
+-- the summary request itself inside the context window.
+function Agent._span_for_summary(span, budget_chars)
+  local picked, used = {}, 0
+  for i = #span, 1, -1 do
+    local text = json.encode(span[i])
+    local room = budget_chars - used
+    if room <= 200 then break end
+    if #text > 4000 then text = text:sub(1, 4000) .. "... [truncated]" end
+    if #text > room then text = text:sub(1, room) .. "... [truncated]" end
+    table.insert(picked, 1, text)
+    used = used + #text
+  end
+  local omitted = #span - #picked
+  if omitted > 0 then
+    table.insert(picked, 1, "[... " .. omitted .. " earlier messages omitted for length]")
+  end
+  return table.concat(picked, "\n")
+end
+
+-- Summarize messages[2 .. start-1] into a checkpoint spliced into the system
+-- message and keep messages[start..#] verbatim. Returns new_messages, or nil,
+-- reason when there is nothing to compact, the summary call failed, or the
+-- result would not shrink the history.
+function Agent:compact_history(llm, messages, opts)
+  opts = opts or {}
+  local config = self.config
+  local limit = config.context_limit or 200000
+  local retain_tokens = opts.retain_tokens
+    or math.floor(limit * (opts.retain_ratio or config.compact_retain_ratio or 0.16))
+  if #messages < 4 then return nil, "no compactable history yet" end
+  local start = Agent._retain_start(messages, retain_tokens)
+  local span = {}
+  for i = 2, start - 1 do span[#span + 1] = messages[i] end
+  if #span == 0 then return nil, "no compactable history yet" end
+
+  local budget = math.floor(limit * 0.5 * 3.5)
+  local req = {
+    { role = "system", content = Agent.COMPACT_SYSTEM_PROMPT },
+    { role = "user", content = "Conversation span to condense (one JSON message per line):\n\n"
+      .. Agent._span_for_summary(span, budget) .. "\n\nProduce the checkpoint summary now." },
+  }
+  local resp, err = llm:chat(req, nil, {
+    max_tokens = config.compact_max_tokens or 2048,
+    timeout = config.request_timeout or 600,
+  })
+  if not resp then return nil, "summary request failed: " .. tostring(err) end
+  local summary = (resp.content or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  if #summary == 0 then return nil, "summary was empty" end
+
+  local sys = messages[1].content
+  local mark = sys:find(AUGMENT_MARK, 1, true)
+  local base = mark and sys:sub(1, mark - 1) or sys
+  local new_system = base .. "\n\n" .. Agent.COMPACT_PREAMBLE
+    .. "\n<compacted-summary>\n" .. summary .. "\n</compacted-summary>"
+  local aug = self:_augmentations(opts.want_title, opts.session)
+  if #aug > 0 then new_system = new_system .. AUGMENT_MARK .. aug end
+  local new_messages = { { role = "system", content = new_system } }
+  for i = start, #messages do new_messages[#new_messages + 1] = messages[i] end
+  if Agent._messages_tokens(new_messages) >= Agent._messages_tokens(messages) then
+    return nil, "the summary would not shrink the context"
+  end
+  return new_messages
+end
+
 function Agent:run(session, input)
   local provider = require("provider")
   local HttpProvider = provider
@@ -686,6 +798,24 @@ function Agent:run(session, input)
         est = _estimate_total()
         io.write(c.step(string.format(
           "[pruned %d old tool results: context now ~%d tokens]", pruned, est)) .. "\n")
+      end
+      if est > context_limit * threshold and self.config.auto_compact ~= false then
+        local before = Agent._messages_tokens(messages)
+        local new, cerr = self:compact_history(llm, messages, {
+          session = session,
+          want_title = (not self.config.ephemeral) and (not session.title or session.title == ""),
+        })
+        if new then
+          messages = new
+          last_prompt_tokens = nil
+          session.runtime_context = nil
+          local after = Agent._messages_tokens(messages)
+          io.write(c.step(string.format(
+            "[auto-compact: context reduced from ~%d to ~%d tokens]", before, after)) .. "\n")
+        else
+          io.write(c.step(string.format("[auto-compact skipped: %s]", tostring(cer))) .. "\n")
+        end
+        est = Agent._messages_tokens(messages)
       end
       if est > context_limit * threshold then
         io.write(string.format("\n" .. c.step("[context at %d%% (%d/%d). Consider compacting.]") .. "\n",

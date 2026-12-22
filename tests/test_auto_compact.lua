@@ -1,0 +1,171 @@
+-- When the context crosses compact_threshold cluade no longer just warns: it
+-- prunes old tool results, then asks the model for a checkpoint summary of the
+-- oldest span and replaces that span with a system checkpoint, keeping a recent
+-- tail verbatim. The summary request is bounded and never splits a tool pair.
+-- Auto-compaction is skippable with auto_compact = false.
+
+package.path = "./?.lua;./?/init.lua;" .. package.path
+local json = require("vendor.json")
+local Agent = require("agent")
+
+local fail = 0
+local function ok(cond, msg)
+  if cond then print("  ok  - " .. msg) else print("  FAIL- " .. msg); fail = fail + 1 end
+end
+
+local base = os.tmpname(); os.remove(base)
+os.execute("mkdir -p '" .. base .. "'")
+
+local function stub_llm(reply, err)
+  local calls = {}
+  return { calls = calls, chat = function(self, req, tools, opts)
+    calls[#calls + 1] = { req = req, tools = tools, opts = opts }
+    if err then return nil, err end
+    return { content = reply, finish_reason = "stop" }
+  end }
+end
+
+-- 1. _retain_start: retain 0 keeps only the last message; a bigger budget keeps
+--    more; a cut that lands on a tool result moves back to its assistant call.
+do
+  local m = {
+    { role = "system", content = "s" },
+    { role = "user", content = "u1" },
+    { role = "assistant", content = "a1" },
+    { role = "user", content = "u2" },
+    { role = "assistant", content = "a2" },
+  }
+  ok(Agent._retain_start(m, 0) == 5, "retain 0 keeps only the last message")
+  ok(Agent._retain_start(m, 1e9) == 2, "a huge budget keeps everything after the system")
+
+  local pair = {
+    { role = "system", content = "s" },
+    { role = "user", content = "u1" },
+    { role = "assistant", content = "", tool_calls = { { id = "c1", type = "function",
+      ["function"] = { name = "read", arguments = "{}" } } } },
+    { role = "tool", tool_call_id = "c1", content = "{\"status\":\"ok\",\"output\":\"x\"}" },
+  }
+  ok(Agent._retain_start(pair, 0) == 3, "a cut on a tool result moves back to its assistant call")
+end
+
+-- 2. compact_history produces a checkpoint system message plus the retained
+--    tail, from a real summary call.
+do
+  local agent = Agent:init({ model = "test", base_url = "x", max_steps = 3,
+    context_limit = 200000, sessions_dir = base .. "/s" }, base)
+  local pad = string.rep("x", 2000)   -- old turns must outweigh the checkpoint to pass the shrink check
+  local messages = {
+    { role = "system", content = "BASE PROMPT" },
+    { role = "user", content = "first old message " .. pad },
+    { role = "assistant", content = "old answer " .. pad },
+    { role = "user", content = "second old message " .. pad },
+    { role = "assistant", content = "second old answer " .. pad },
+    { role = "user", content = "recent question " .. pad },
+    { role = "assistant", content = "recent answer" },
+  }
+  local before = Agent._messages_tokens(messages)
+  local llm = stub_llm("SUMMARY TEXT")
+  local new, err = agent:compact_history(llm, messages, { retain_tokens = 0 })
+  ok(new ~= nil, "compaction returns a new list (" .. tostring(err) .. ")")
+  ok(new and new[1].role == "system", "the first message is the system checkpoint")
+  local sys = new and new[1].content or ""
+  ok(sys:find("BASE PROMPT", 1, true) ~= nil, "the base prompt survives")
+  ok(sys:find(Agent.COMPACT_PREAMBLE, 1, true) ~= nil, "the checkpoint preamble is present")
+  ok(sys:find("<compacted-summary>\nSUMMARY TEXT\n</compacted-summary>", 1, true) ~= nil,
+    "the summary is wrapped in compacted-summary tags")
+  ok(new and #new == 2 and new[2].content == "recent answer", "only the last message is retained verbatim")
+  ok(new and Agent._messages_tokens(new) < before, "the new history is smaller")
+  ok(#llm.calls == 1, "exactly one summary call was made")
+  local req = llm.calls[1].req
+  ok(req[1].role == "system" and req[1].content:find("CONTEXT CHECKPOINT COMPACTION", 1, true) ~= nil,
+    "the summary request carries the checkpoint instructions")
+  ok(req[2].content:find("first old message", 1, true) ~= nil, "the span is sent to the summarizer")
+  ok(llm.calls[1].tools == nil, "the summary request sends no tools")
+end
+
+-- 3. Failures: a failed or empty summary leaves the history alone.
+do
+  local agent = Agent:init({ model = "test", base_url = "x", max_steps = 3,
+    context_limit = 200000, sessions_dir = base .. "/s" }, base)
+  local messages = {
+    { role = "system", content = "BASE" },
+    { role = "user", content = "u1" }, { role = "assistant", content = "a1" },
+    { role = "user", content = "u2" }, { role = "assistant", content = "a2" },
+  }
+  local new, err = agent:compact_history(stub_llm(nil, "boom"), messages, { retain_tokens = 0 })
+  ok(new == nil and tostring(err):find("summary request failed", 1, true) ~= nil, "a failed request is reported")
+  local new2, err2 = agent:compact_history(stub_llm("   "), messages, { retain_tokens = 0 })
+  ok(new2 == nil and tostring(err2):find("empty", 1, true) ~= nil, "an empty summary is refused")
+  local tiny = {
+    { role = "system", content = "S" },
+    { role = "user", content = "u1" }, { role = "assistant", content = "a1" },
+  }
+  local new3, err3 = agent:compact_history(stub_llm("x"), tiny, { retain_tokens = 0 })
+  ok(new3 == nil and tostring(err3):find("no compactable history", 1, true) ~= nil,
+    "a too-short history is not compacted")
+end
+
+-- 4. The run loop compacts by threshold; auto_compact = false only warns.
+do
+  local function run_once(auto_compact)
+    local step, saw_summary_call = 0, 0
+    local summary_reqs = {}
+    package.loaded["provider"] = {
+      new = function(self, _) return setmetatable({}, { __index = self }) end,
+      chat = function(_, messages, tools, opts)
+        if tools == nil then
+          saw_summary_call = saw_summary_call + 1
+          summary_reqs[#summary_reqs + 1] = messages
+          return { content = "CHECKPOINT BODY", finish_reason = "stop" }
+        end
+        step = step + 1
+        if step == 1 then
+          return { content = "", finish_reason = "tool_calls", usage = { total_tokens = 1 },
+            tool_calls = { { id = "c1", type = "function",
+              ["function"] = { name = "bash", arguments = json.encode({ command = "echo hi" }) } } } }
+        end
+        return { content = "done", finish_reason = "stop", usage = { total_tokens = 1 } }
+      end,
+    }
+    local config = { model = "test", base_url = "x", max_steps = 3, context_limit = 500,
+      compact_threshold = 0.5, sessions_dir = base .. "/s" }
+    if auto_compact ~= nil then config.auto_compact = auto_compact end
+    local agent = Agent:init(config, base)
+    local session = { id = "t", cwd = base, messages = {} }
+    local rw, rf = io.write, io.flush
+    io.write = function() end; io.flush = function() end
+    agent:run(session, "go " .. string.rep("x", 2000))
+    io.write, io.flush = rw, rf
+    return session, saw_summary_call, summary_reqs
+  end
+
+  local session, calls = run_once(nil)
+  ok(calls == 1, "the run made one checkpoint summary call (" .. calls .. ")")
+  ok(session.messages[1].content:find("<compacted-summary>\nCHECKPOINT BODY\n</compacted-summary>", 1, true) ~= nil,
+    "the session's system message is the checkpoint")
+  local filler = false
+  for _, m in ipairs(session.messages) do
+    if type(m.content) == "string" and m.content:find("xxxxxxxx", 1, true) then filler = true end
+  end
+  ok(not filler, "the long old prompt was dropped from the live history")
+
+  local session2, calls2 = run_once(false)
+  ok(calls2 == 0, "auto_compact = false makes no summary call")
+  local keeper = false
+  for _, m in ipairs(session2.messages) do
+    if type(m.content) == "string" and m.content:find("xxxxxxxx", 1, true) then keeper = true end
+  end
+  ok(keeper, "with auto_compact = false the old prompt is kept")
+end
+
+-- 5. Config defaults exist.
+do
+  local Store = require("store")
+  local cfg = Store.load_config(base)
+  ok(cfg.auto_compact ~= nil, "auto_compact has a default")
+  ok(cfg.compact_retain_ratio ~= nil, "compact_retain_ratio has a default")
+  ok(cfg.compact_max_tokens ~= nil, "compact_max_tokens has a default")
+end
+
+os.execute("rm -rf '" .. base .. "'")
+if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end

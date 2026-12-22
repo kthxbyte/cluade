@@ -266,7 +266,7 @@ Each step (the on-screen counter is a plain `[step N]`, not `N/M`):
 2. If tool_calls: for each, check permission, prompt user if `ask`, execute, append result, and feed the call's normalized signature + error status to the loop detector (§4.5). A `todo_write` result (status `todos`) replaces `session.todos` and resets the nudge counter; an error result leaves the list untouched.
 3. After the step's tool calls, consult the loop detector — it may inject a warning to the model or stop the turn.
 4. If `finish_reason == "stop"` — break.
-5. At 85% context threshold: prune old tool results (below), then nudge LLM to call `compact(summary)` to free context.
+5. At 85% context threshold: prune old tool results, then auto-compact the history (both below); if the context is still over the threshold the model is nudged to call `compact(summary)` itself.
 6. If `session.todos` still has an open item, bump the unchanged-list counter; at `Agent.TODO_NUDGE_STEPS` (16) the counter resets and a `role="user"` `<system-reminder>` is appended telling the model to reconcile the list with `todo_write` (or clear it with `todos: []`), and `[todo nudge: list unchanged for 16 steps]` is printed. A fully completed (or cleared) list resets the counter.
 7. Persist session after each run.
 
@@ -278,6 +278,28 @@ filling context: when the step's estimate crosses `context_limit * compact_thres
 field and the envelope is re-encoded, so the message stays valid JSON; non-JSON content is cut raw.
 The marker makes a repeat pass a no-op. The count is printed (`[pruned N old tool results: context
 now ~M tokens]`) and the estimate recomputed before the "consider compacting" nudge is decided.
+
+**Auto-compaction.** If the estimate is *still* over the threshold and `auto_compact` is not
+`false`, the agent compacts the history before the next step instead of waiting for the model to
+call `compact`: `Agent:compact_history(llm, messages, opts)` sends a separate, tool-less summary
+request (system prompt `Agent.COMPACT_SYSTEM_PROMPT`, output capped by `compact_max_tokens`, 2048)
+whose user message is the oldest span serialized one JSON message per line by
+`Agent._span_for_summary` — bounded to half the context window, newest messages first, single
+messages truncated, with `[... N earlier messages omitted for length]` when the span does not fit.
+The span is `messages[2 .. start-1]`; `start` comes from `Agent._retain_start(messages, retain_tokens)`
+with `retain_tokens = context_limit * compact_retain_ratio` (16%), so the newest tail stays verbatim,
+and a cut that would land on a `role="tool"` result moves back to the assistant call that produced
+it (a tool pair is never split). The summary is spliced into the system message as
+`Agent.COMPACT_PREAMBLE` + `<compacted-summary>…</compacted-summary>`, keeping the persistent base
+before the augmentation marker and re-adding the per-turn augmentations, and the messages from
+`start` onward are kept as they were. The result is refused (`nil, reason`) when there is no
+compactable history (fewer than 4 messages or an empty span), when the summary request fails, when
+the reply is empty, or when it would not shrink `Agent._messages_tokens`. On success the live
+history is replaced, `last_prompt_tokens` and `session.runtime_context` are cleared (so the facts are
+re-emitted on the next run), and `[auto-compact: context reduced from ~A to ~B tokens]` is printed;
+on refusal `[auto-compact skipped: <reason>]`. If the estimate is still over the threshold after that,
+the `[context at N% (E/L). Consider compacting.]` nudge is printed. `auto_compact = false` disables
+the summary call entirely and keeps the old warning-only behavior.
 
 The loop runs until the model finishes (`stop`), the loop detector halts it, or
 the `config.max_steps` **safety backstop** is reached (default 100 — a defense-in-depth
@@ -535,6 +557,9 @@ No Python, no Node.js, no LuaSocket, no systemd — intentionally minimal.
   "reasoning_effort": "max",
   "context_limit": 200000,
   "compact_threshold": 0.85,
+  "auto_compact": true,
+  "compact_retain_ratio": 0.16,
+  "compact_max_tokens": 2048,
   "permissions": {
     "bash": "allow",
     "write": "allow"
@@ -545,6 +570,13 @@ No Python, no Node.js, no LuaSocket, no systemd — intentionally minimal.
 `max_steps` is a safety backstop only; loop detection (§4.5) is the real guard.
 The `permissions` block overrides the per-tool defaults from `tools.lua` (§4.7);
 list only the tools you want to change. The values shown above are the defaults.
+
+`auto_compact` (default `true`) is the switch for automatic history compaction at
+`compact_threshold` (§4.4); setting it to `false` restores the warning-only
+behavior. `compact_retain_ratio` (default `0.16`) is the share of `context_limit`
+kept verbatim after a compaction, and `compact_max_tokens` (default `2048`) caps
+the output of the checkpoint summary request. All three are persisted by
+`Store.save_config`.
 
 For how `thinking` / `reasoning_effort` / `max_tokens` actually reach the API
 (and why there is no `extra_body`), see §5.1. Unrecognized config keys are loaded
@@ -583,7 +615,7 @@ bogus values like 288%.
 ## 11. Key Design Decisions
 
 1. **curl-based HTTP** — avoids need for LuaSocket at provider level. Temp files via `os.tmpname()` for request bodies.
-2. **LLM-driven compaction** — agent calls `compact(summary)` at milestones; nudged at 85% context threshold.
+2. **LLM-driven compaction** — agent calls `compact(summary)` at milestones; at the 85% context threshold old tool results are pruned and the history is auto-compacted into a checkpoint summary (§4.4).
 3. **Skill system** — SKILL.md with YAML frontmatter (Claude Code compatible). Discovered at startup, loaded on demand.
 4. **Line editing** — pure Lua raw-terminal module: history ring, cursor keys, backspace, Delete, bracketed paste, Ctrl+C graceful.
 5. **Browser-mimicking headers** — web_search and web_fetch send an Edge UA plus Accept/Sec-CH-UA/Sec-Fetch-* headers to get past naive bot checks.

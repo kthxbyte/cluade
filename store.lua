@@ -150,6 +150,9 @@ function Store.load_config(project_dir)
     request_retries = 2,   -- retries after the first attempt for transient failures
     context_limit = 200000,
     compact_threshold = 0.85,
+    auto_compact = true,          -- summarize by threshold instead of only warning
+    compact_retain_ratio = 0.16,  -- share of the context kept verbatim by auto-compaction
+    compact_max_tokens = 2048,    -- output cap of the checkpoint summary request
     -- No permissions default here: tools.lua's DEFAULT_PERMISSIONS is the single
     -- source of truth. A config.json may override per-tool levels (applied in
     -- Agent:init); absent that, the tool defaults stand.
@@ -185,7 +188,8 @@ end
 -- plan) that must never be written back to disk.
 local CONFIG_KEYS = {
   "base_url", "model", "api_key", "max_steps", "max_tokens", "request_timeout",
-  "context_limit", "compact_threshold", "permissions", "system_prompt", "host",
+  "context_limit", "compact_threshold", "auto_compact", "compact_retain_ratio",
+  "compact_max_tokens", "permissions", "system_prompt", "host",
 }
 
 -- Persist the config whitelist to ~/.cluade/config.json. Returns ok, err.
