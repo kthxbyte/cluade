@@ -39,6 +39,7 @@ function Commands.handle(line, ctx)
       session.cwd = loaded.cwd or session.cwd
       session.title = loaded.title
       session.model = loaded.model
+      session.todos = loaded.todos
       Store.resolve_model(session, config, nil)
       out(c.cyan("Resumed session " .. id))
     end
@@ -50,6 +51,7 @@ function Commands.handle(line, ctx)
     session.messages = {}
     session.cwd = new_s.cwd
     session.title = nil
+    session.todos = nil
     session.model = config.model
     out(c.cyan("New session: " .. new_s.id))
     return "continue"

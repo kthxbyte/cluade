@@ -151,5 +151,40 @@ do
   ok(table.concat(buf, "\n"):find("No todo list", 1, true) ~= nil, "/todos reports an empty list")
 end
 
+-- 9. /resume carries the saved todo list and /new clears it.
+do
+  local Store = require("store")
+  local sdir = base .. "/sess"
+  local with_id, plain_id = "todo_sess", "plain_sess"
+  Store.save_session(sdir, with_id, { id = with_id, cwd = base, messages = {},
+    todos = { { content = "old task", status = "pending" } } })
+  Store.save_session(sdir, plain_id, { id = plain_id, cwd = base, messages = {} })
+
+  local session = { id = "live", cwd = base, messages = {}, model = "m",
+    todos = { { content = "leaked task", status = "pending" } } }
+  local buf = {}
+  local ctx = { config = { model = "m" }, sessions_dir = sdir, session = session,
+    out = function(s) buf[#buf + 1] = s end }
+  Commands.handle("/resume " .. plain_id, ctx)
+  ok(session.todos == nil or #session.todos == 0,
+    "resuming a session without todos does not keep the old list")
+  session.todos = { { content = "leaked task", status = "pending" } }
+  Commands.handle("/resume " .. with_id, ctx)
+  ok(type(session.todos) == "table" and #session.todos == 1
+    and session.todos[1].content == "old task", "resume copies the saved todo list")
+  buf = {}
+  Commands.handle("/todos", ctx)
+  ok(table.concat(buf, "\n"):find("[pending] old task", 1, true) ~= nil,
+    "/todos shows the resumed list")
+
+  buf = {}
+  Commands.handle("/new", ctx)
+  ok(session.todos == nil or #session.todos == 0, "/new clears the todo list")
+  buf = {}
+  Commands.handle("/todos", ctx)
+  ok(table.concat(buf, "\n"):find("No todo list", 1, true) ~= nil,
+    "/todos reports no list after /new")
+end
+
 os.execute("rm -rf '" .. base .. "'")
 if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end
