@@ -94,7 +94,19 @@ do
   ok(kill.status == "error", "unknown job_kill errors")
 end
 
--- 6. An empty registry lists cleanly.
+-- 6. A bad workdir is reported as a failed job, not as killed. (Runs before
+-- the registry reset: ids restart at job-1 after it, which would reuse a
+-- finished job's .exit file and read a stale status.)
+do
+  local r = T.execute(base, "bash", { command = "ls", workdir = "/nonexistent-workdir-xyz", run_in_background = true })
+  local id = r.output:match("(job%-%d+)")
+  ok(id ~= nil, "the job still starts")
+  local out = T.execute(base, "job_output", { job_id = id, wait = 5 })
+  ok(out.output:find("[status: exited 1]", 1, true) ~= nil,
+    "a failed cd reports exited 1 (" .. tostring(out.output) .. ")")
+end
+
+-- 7. An empty registry lists cleanly.
 do
   T._reset_jobs()
   local list = T.execute(base, "job_list", {})

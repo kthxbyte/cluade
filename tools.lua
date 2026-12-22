@@ -772,8 +772,11 @@ function Tools._job_start(cwd, params)
   local log = dir .. "/" .. id .. ".log"
   local exitf = dir .. "/" .. id .. ".exit"
   -- The command runs in a subshell: an `exit N` in it must end only the
-  -- subshell, or the wrapper would die before recording the exit code.
-  local inner = "cd " .. _shell_escape(workdir) .. " || exit 1; (\n" .. command
+  -- subshell, or the wrapper would die before recording the exit code. A
+  -- failing cd records 1 in the .exit file, so the job reports exited 1
+  -- rather than being inferred as killed from the missing file.
+  local inner = "cd " .. _shell_escape(workdir) .. " || { echo 1 > " .. _shell_escape(exitf)
+    .. "; exit 1; }; (\n" .. command
     .. "\n) > " .. _shell_escape(log) .. " 2>&1 < /dev/null; echo $? > " .. _shell_escape(exitf)
   local launcher = (_have_setsid() and "setsid " or "") .. "sh -c " .. _shell_escape(inner)
     .. " >/dev/null 2>&1 </dev/null & echo $!"
