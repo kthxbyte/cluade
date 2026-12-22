@@ -167,5 +167,42 @@ do
   ok(cfg.compact_max_tokens ~= nil, "compact_max_tokens has a default")
 end
 
+-- 6. _span_for_summary stays inside its budget, caps oversized messages and
+--    notes how many messages it had to drop.
+do
+  ok(Agent._span_for_summary({}, 1000) == "", "an empty span serializes to the empty string")
+
+  local many = {}
+  for i = 1, 40 do
+    many[i] = { role = "user", content = "message " .. i .. " " .. string.rep("z", 300) }
+  end
+  local budget = 5000
+  local out = Agent._span_for_summary(many, budget)
+  ok(#out <= budget + 200, "a long span stays inside the budget (#out=" .. #out .. ")")
+  ok(out:find("earlier messages omitted for length", 1, true) ~= nil,
+    "dropped messages are noted in the span")
+
+  local big = { { role = "user", content = string.rep("q", 6000) } }
+  local capped = Agent._span_for_summary(big, 100000)
+  ok(#capped <= 4000 + 200, "an oversized message is capped (#capped=" .. #capped .. ")")
+  ok(capped:find("... [truncated]", 1, true) ~= nil, "the cap is marked as truncated")
+end
+
+-- 7. A summary that would not shrink the history is refused.
+do
+  local agent = Agent:init({ model = "test", base_url = "x", max_steps = 3,
+    context_limit = 200000, sessions_dir = base .. "/s" }, base)
+  local tiny_messages = {
+    { role = "system", content = "S" },
+    { role = "user", content = "u1" }, { role = "assistant", content = "a1" },
+    { role = "user", content = "u2" }, { role = "assistant", content = "a2" },
+  }
+  local new, err = agent:compact_history(
+    stub_llm("a very long summary " .. string.rep("y", 500)), tiny_messages, { retain_tokens = 0 })
+  ok(new == nil, "a summary longer than the history is refused")
+  ok(tostring(err):find("would not shrink", 1, true) ~= nil,
+    "the refusal reports that it would not shrink")
+end
+
 os.execute("rm -rf '" .. base .. "'")
 if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end
