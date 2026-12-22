@@ -265,9 +265,13 @@ local AUGMENT_MARK = "\n\n-- cluade session context (rebuilt each turn) --\n\n"
 -- reconcile it. A seam: tests lower it.
 Agent.TODO_NUDGE_STEPS = 16
 
-local function _todo_lines(todos)
+-- One "[status] content" line per item. Public and guarded: session.todos can
+-- come from a hand-edited or corrupt session file, so a missing status or
+-- content must render as a placeholder instead of raising. Shared by the
+-- per-turn augmentations, the run-loop nudge and the REPL /todos command.
+function Agent._todo_lines(todos)
   local lines = {}
-  for _, t in ipairs(todos) do
+  for _, t in ipairs(todos or {}) do
     lines[#lines + 1] = "[" .. tostring(t.status or "pending") .. "] " .. tostring(t.content or "")
   end
   return table.concat(lines, "\n")
@@ -296,9 +300,10 @@ function Agent:_augmentations(want_title, session)
   -- Plan mode removes set_title and todo_write from the toolset, so nudging the
   -- model toward them would point at tools it does not have.
   local plan = self.config and self.config.plan
-  if not plan and session and type(session.todos) == "table" and #session.todos > 0 then
+  local ephemeral = self.config and self.config.ephemeral
+  if not plan and not ephemeral and session and type(session.todos) == "table" and #session.todos > 0 then
     parts[#parts + 1] = "Current todo list (update it with todo_write, passing the complete replacement array):\n"
-      .. _todo_lines(session.todos)
+      .. Agent._todo_lines(session.todos)
   end
   if want_title and not plan then
     parts[#parts + 1] = "Name this session: once its purpose is clear (after a message or two), call set_title once with a concise 3-6 word title. Decide it yourself; don't ask."
@@ -914,7 +919,8 @@ function Agent:run(session, input)
     -- A todo list with open items that the model has not touched for a while
     -- drifts out of date: remind it to reconcile the list, in band, so the
     -- reminder never leaves the history and stays replayable.
-    if not self.config.plan and type(session.todos) == "table" and #session.todos > 0 then
+    if not self.config.plan and not self.config.ephemeral
+      and type(session.todos) == "table" and #session.todos > 0 then
       local open = false
       for _, t in ipairs(session.todos) do
         if t.status ~= "completed" then open = true end
@@ -923,10 +929,6 @@ function Agent:run(session, input)
         todo_steps = todo_steps + 1
         if todo_steps >= Agent.TODO_NUDGE_STEPS then
           todo_steps = 0
-          local lines = {}
-          for _, t in ipairs(session.todos) do
-            lines[#lines + 1] = "[" .. t.status .. "] " .. json.encode(t.content)
-          end
           messages[#messages + 1] = { role = "user", content =
             "<system-reminder>\nAn open task list has remained unchanged while the work continued. "
             .. "Reconcile it with actual progress before proceeding when the list is still useful. "
@@ -935,7 +937,7 @@ function Agent:run(session, input)
             .. "leave later work `pending`. Rebuild the array when its items no longer match the task. "
             .. "If tracking adds no value, clear the recorded list with `todos: []`. Keep this "
             .. "maintenance note out of the response to the user.\n\nCurrent todo list:\n"
-            .. table.concat(lines, "\n") .. "\n</system-reminder>" }
+            .. Agent._todo_lines(session.todos) .. "\n</system-reminder>" }
           io.write(c.step("[todo nudge: list unchanged for " .. Agent.TODO_NUDGE_STEPS .. " steps]") .. "\n")
         end
       else

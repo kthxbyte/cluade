@@ -186,5 +186,72 @@ do
     "/todos reports no list after /new")
 end
 
+-- 10. One guarded renderer for every surface: a corrupt item (missing status or
+--     content) must not crash the augmentations, the nudge or /todos, and the
+--     content is printed raw rather than JSON-quoted.
+do
+  local agent = Agent:init({ model = "test", base_url = "x", max_steps = 3, sessions_dir = base .. "/s" }, base)
+  local session = { id = "t", cwd = base, messages = {},
+    todos = { { content = "kept" }, { status = "pending" } } }
+  local aug = agent:_augmentations(false, session)
+  ok(aug:find("[pending] kept", 1, true) ~= nil, "an item with no status renders as pending")
+  ok(aug:sub(-10) == "[pending] ", "an item with no content renders as an empty string")
+
+  local buf = {}
+  local status = Commands.handle("/todos", { config = { model = "m" }, sessions_dir = base .. "/s",
+    session = session, out = function(s) buf[#buf + 1] = s end })
+  local printed = table.concat(buf, "\n")
+  ok(status == "continue", "/todos survives a corrupt item")
+  ok(printed:find("[pending] kept", 1, true) ~= nil, "/todos prints the guarded lines")
+
+  -- The nudge and the augmentation list render identically: raw content, no
+  -- JSON quoting around a value that contains a double quote.
+  local quoted = { id = "t", cwd = base, messages = {},
+    todos = { { content = 'say "hi"', status = "in_progress" } } }
+  local aug2 = agent:_augmentations(false, quoted)
+  ok(aug2:find('[in_progress] say "hi"', 1, true) ~= nil,
+    "the augmentation list prints content unquoted")
+  ok(aug2:find('\\"', 1, true) == nil, "the augmentation list never JSON-escapes content")
+
+  Agent.TODO_NUDGE_STEPS = 1
+  local step = 0
+  package.loaded["provider"] = {
+    new = function(self, _) return setmetatable({}, { __index = self }) end,
+    chat = function(_, messages)
+      step = step + 1
+      if step == 1 then
+        return { content = "", finish_reason = "tool_calls", usage = { total_tokens = 1 },
+          tool_calls = { { id = "c1", type = "function",
+            ["function"] = { name = "todo_write", arguments = json.encode({ todos = {
+              { content = 'say "hi"', status = "in_progress" } } }) } } } }
+      end
+      return { content = "ok", finish_reason = "stop", usage = { total_tokens = 1 } }
+    end,
+  }
+  local nudge_agent = Agent:init({ model = "test", base_url = "x", max_steps = 3,
+    sessions_dir = base .. "/s" }, base)
+  local ns = { id = "t", cwd = base, messages = {} }
+  local rw, rf = io.write, io.flush
+  io.write = function() end; io.flush = function() end
+  nudge_agent:run(ns, "go")
+  io.write, io.flush = rw, rf
+  local nudge
+  for _, m in ipairs(ns.messages) do
+    if m.role == "user" and type(m.content) == "string"
+      and m.content:find("An open task list", 1, true) then nudge = m.content end
+  end
+  ok(nudge ~= nil and nudge:find('[in_progress] say "hi"', 1, true) ~= nil,
+    "the nudge prints content unquoted, like the augmentation list")
+  ok(nudge ~= nil and nudge:find('\\"', 1, true) == nil, "the nudge no longer JSON-quotes content")
+  Agent.TODO_NUDGE_STEPS = 16
+
+  -- An ephemeral run has no todo_write, so it must not advertise a list either.
+  -- (Agent:init mutates the shared Agent table, so this goes last.)
+  local eph = Agent:init({ model = "test", base_url = "x", max_steps = 3,
+    sessions_dir = base .. "/s", ephemeral = true }, base)
+  ok(eph:_augmentations(false, session):find("Current todo list", 1, true) == nil,
+    "an ephemeral run never advertises the todo list")
+end
+
 os.execute("rm -rf '" .. base .. "'")
 if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end

@@ -4,6 +4,8 @@
 
 local Store = require("store")
 local c = require("colors")
+-- agent.lua never requires commands.lua, so this is not a cycle.
+local Agent = require("agent")
 
 local Commands = {}
 
@@ -77,8 +79,10 @@ function Commands.handle(line, ctx)
     if type(session.todos) ~= "table" or #session.todos == 0 then
       out("No todo list.")
     else
-      for _, t in ipairs(session.todos) do
-        out("[" .. t.status .. "] " .. t.content)
+      -- The same guarded renderer the agent uses, so a corrupt item in a
+      -- hand-edited session file prints a placeholder instead of raising.
+      for item in (Agent._todo_lines(session.todos) .. "\n"):gmatch("([^\n]*)\n") do
+        out(item)
       end
     end
     return "continue"
