@@ -394,6 +394,10 @@ Tools.READ_MAX_LINES = READ_MAX_LINES
 Tools.READ_MAX_BYTES = READ_MAX_BYTES
 Tools.READ_MAX_LINE_CHARS = READ_MAX_LINE_CHARS
 
+-- Cap shared by glob/grep; hitting it is announced in the result.
+local SEARCH_LIMIT = 200
+Tools.SEARCH_LIMIT = SEARCH_LIMIT
+
 local function _read_window(path, offset, limit)
   local f, err = io.open(path, "r")
   if not f then return nil, err end
@@ -771,9 +775,14 @@ function Tools.execute_glob(cwd, params)
       error = "glob: a wildcard in a directory component is not supported; use ** to match any depth" }), 0
   end
   local cmd = 'find ' .. _shell_escape(dir) .. (recursive and "" or " -maxdepth 1")
-    .. ' -name ' .. _shell_escape(name) .. ' 2>/dev/null | head -100'
+    .. ' -name ' .. _shell_escape(name)
+    .. " ! -path '*/.git/*' 2>/dev/null | head -" .. tostring(SEARCH_LIMIT)
   local output = _run(cmd)
   local result = (output and #output > 0) and output or "(no matches)"
+  local n = select(2, result:gsub("\n", ""))
+  if result ~= "(no matches)" and n >= SEARCH_LIMIT then
+    result = result .. "(truncated at " .. SEARCH_LIMIT .. " results; refine the pattern or path)\n"
+  end
   return ({ status = "ok", output = result }), _token_estimate(result)
 end
 
@@ -782,9 +791,15 @@ function Tools.execute_grep(cwd, params)
   local search_path = params.path or cwd
   if not search_path:match("^/") then search_path = cwd .. "/" .. search_path end
   local include = params.include and ('--include=' .. _shell_escape(params.include)) or ""
-  local cmd = 'grep -rn ' .. include .. ' ' .. _shell_escape(pattern) .. ' ' .. _shell_escape(search_path) .. ' 2>/dev/null | head -100'
+  -- busybox grep has no --exclude-dir: filter .git out of the match stream.
+  local cmd = 'grep -rn ' .. include .. ' ' .. _shell_escape(pattern) .. ' '
+    .. _shell_escape(search_path) .. " 2>/dev/null | grep -v '/\\.git/' | head -" .. tostring(SEARCH_LIMIT)
   local output = _run(cmd)
   local result = (output and #output > 0) and output or "(no matches)"
+  local n = select(2, result:gsub("\n", ""))
+  if result ~= "(no matches)" and n >= SEARCH_LIMIT then
+    result = result .. "(truncated at " .. SEARCH_LIMIT .. " results; refine the pattern or path)\n"
+  end
   return ({ status = "ok", output = result }), _token_estimate(result)
 end
 
