@@ -442,9 +442,9 @@ wrap it in `extra_body` (that key does nothing).
 
 **`grep`**: Runs `grep -rn` with optional `--include` filter, capped at 100 lines.
 
-**`web_search`**: Fetches DuckDuckGo HTML with Chrome 147 user-agent, parses result links and snippets.
+**`web_search`**: Fetches DuckDuckGo HTML with the browser header set (`BROWSER_HEADERS` in `tools.lua`), parses result links and snippets.
 
-**`web_fetch`**: Fetches URL with Chrome 147 user-agent, 15s timeout, caps response at 32KB.
+**`web_fetch`**: Fetches URL with the browser header set (Edge UA, Accept, Sec-CH-UA, Sec-Fetch-*; compression negotiated by curl via `--compressed`), 15s timeout, caps response at 32KB.
 
 **`compact`**: LLM-driven context compaction. When called with a `summary`, the agent prunes conversation history after the system prompt, replacing it with the summary. LLM decides when to call it (nudged at 85% context threshold).
 
@@ -555,7 +555,7 @@ bogus values like 288%.
 2. **LLM-driven compaction** — agent calls `compact(summary)` at milestones; nudged at 85% context threshold.
 3. **Skill system** — SKILL.md with YAML frontmatter (Claude Code compatible). Discovered at startup, loaded on demand.
 4. **Line editing** — pure Lua raw-terminal module: history ring, cursor keys, backspace, Delete, bracketed paste, Ctrl+C graceful.
-5. **Chrome 147 UA** — web_search and web_fetch spoof a Chrome user-agent to avoid bot blocking.
+5. **Browser-mimicking headers** — web_search and web_fetch send an Edge UA plus Accept/Sec-CH-UA/Sec-Fetch-* headers to get past naive bot checks.
 6. **ANSI colors** — cyan prompt, green tool labels, magenta status bar, red errors.
 7. **Loop detection** — deterministic warn-then-stop guard (`loopdetect.lua`, §4.5) replaces the old hard step cap: the model runs as long as it makes progress and is stopped only when it's actually stuck (identical calls or repeated errors). `config.max_steps` (default 100) remains as a high safety backstop.
 9. **Smart bash gate** — `bash` stays `allow` for flow, but a conservative detector (`dangercheck.lua`, §4.7) escalates only catastrophic, irreversible commands to a confirmation prompt. Protects against model error without babysitting; prefers false negatives to false positives.

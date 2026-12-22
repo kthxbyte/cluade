@@ -1,6 +1,25 @@
 local json = require("vendor.json")
 
-local CHROME_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+-- Browser-like request headers for the web tools. Many sites (and naive bot
+-- checkers) reject a bare curl: an Edge UA plus the Accept / Sec-CH-UA /
+-- Sec-Fetch set that a real navigation sends gets through most of them.
+-- Accept-Encoding is deliberately absent -- curl advertises it itself under
+-- --compressed, listing only the codecs it can decode (a hardcoded
+-- "br, zstd" would hand back raw compressed bytes on a curl built without them).
+local BROWSER_HEADERS = {
+  { "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0" },
+  { "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7" },
+  { "Accept-Language", "es-CL,es;q=0.9,en;q=0.8" },
+  { "Sec-CH-UA", '"Microsoft Edge";v="159", "Chromium";v="159", "Not.A/Brand";v="99"' },
+  { "Sec-CH-UA-Mobile", "?0" },
+  { "Sec-CH-UA-Platform", '"Windows"' },
+  { "Sec-CH-UA-Platform-Version", '"15.0.0"' },
+  { "Sec-Fetch-Dest", "document" },
+  { "Sec-Fetch-Mode", "navigate" },
+  { "Sec-Fetch-Site", "none" },
+  { "Sec-Fetch-User", "?1" },
+  { "Upgrade-Insecure-Requests", "1" },
+}
 
 local Tools = {}
 
@@ -354,6 +373,22 @@ local function _url_encode(s)
   end))
 end
 
+-- The curl invocation for one GET: the browser header set plus the response
+-- trailer. Built apart from _http_get so headers and quoting are testable
+-- without a network. A seam: tests assert on Tools._curl_get_cmd.
+local function _curl_get_cmd(url, timeout)
+  local parts = {
+    "curl -sS --http1.1 --compressed --max-time " .. tostring(timeout or 15),
+    "-w '\\n%{http_code}'",
+    _shell_escape(url),
+  }
+  for _, h in ipairs(BROWSER_HEADERS) do
+    parts[#parts + 1] = "-H " .. _shell_escape(h[1] .. ": " .. h[2])
+  end
+  return table.concat(parts, " ")
+end
+Tools._curl_get_cmd = _curl_get_cmd
+
 -- HTTP GET via curl -- the same transport provider.lua uses, so the web tools
 -- need no LuaSocket/luasec. Returns the body of a 2xx response, else nil, err.
 -- Bounded by `timeout` seconds. A seam: tests stub Tools._http_get.
@@ -361,9 +396,7 @@ local function _http_get(url, timeout)
   local errf = os.tmpname()
   -- Trailing status code, then curl's exit status via a marker: Lua 5.1's
   -- popen:close() does not surface the child's exit code.
-  local cmd = "curl -sS --http1.1 --max-time " .. tostring(timeout or 15)
-    .. " -A " .. _shell_escape(CHROME_UA)
-    .. " -w '\\n%{http_code}' " .. _shell_escape(url)
+  local cmd = _curl_get_cmd(url, timeout)
     .. " 2>" .. _shell_escape(errf)
     .. "; printf '\\n__CURL_EXIT__%s' \"$?\""
   local f = io.popen(cmd)
