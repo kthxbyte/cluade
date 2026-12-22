@@ -97,5 +97,55 @@ do
   T.set_observe_writes(false); T._reset_observed()
 end
 
+-- 7. The registry keys on the normalized path, so a differently spelled read
+--    still authorizes the write (and a different read spelling is not a
+--    spurious refusal). A transient _stat failure never erases an observation.
+do
+  T.set_observe_writes(true); T._reset_observed()
+  local path = put("norm.txt", "one\n")
+  local r1 = T.execute(base, "read", { filePath = base .. "//norm.txt" })
+  ok(r1.status == "ok", "a read through a // spelling succeeds")
+  local w1 = T.execute(base, "write", { filePath = path, content = "two\n" })
+  ok(w1.status == "ok", "reading base//norm.txt authorizes writing base/norm.txt")
+
+  T._reset_observed()
+  local r2 = T.execute(base, "read", { filePath = base .. "/./norm.txt" })
+  ok(r2.status == "ok", "a read through a /./ spelling succeeds")
+  local w2 = T.execute(base, "write", { filePath = path, content = "three\n" })
+  ok(w2.status == "ok", "reading base/./norm.txt authorizes writing base/norm.txt")
+
+  T._reset_observed()
+  T.execute(base, "read", { filePath = "./norm.txt" })
+  local w3 = T.execute(base, "write", { filePath = "norm.txt", content = "four\n" })
+  ok(w3.status == "ok", "reading ./norm.txt authorizes writing norm.txt")
+  -- A trailing slash collapses too (directories, but the key must match).
+  T._reset_observed()
+  T.execute(base, "read", { filePath = path .. "/" })
+  local w4 = T.execute(base, "write", { filePath = path, content = "five\n" })
+  ok(w4.status == "ok", "reading with a trailing slash authorizes the write")
+
+  -- A transient _stat failure during the refresh must not erase the recorded
+  -- observation: the next write is refused as stale, not as never read.
+  T._reset_observed()
+  local p3 = put("keep.txt", "alpha\n")
+  T.execute(base, "read", { filePath = p3 })
+  local real_stat = T._stat
+  local stat_calls = 0
+  T._stat = function(p)
+    if p == p3 then
+      stat_calls = stat_calls + 1
+      if stat_calls == 2 then return nil end      -- the post-write refresh misses
+    end
+    return real_stat(p)
+  end
+  local w5 = T.execute(base, "write", { filePath = p3, content = "beta\n" })
+  T._stat = real_stat
+  ok(w5.status == "ok", "a write whose post-write stat misses still succeeds")
+  local w6 = T.execute(base, "write", { filePath = p3, content = "gamma\n" })
+  ok(w6.status == "error" and w6.error:find("file changed since it was last read", 1, true) ~= nil,
+    "the observation survived the transient _stat failure (" .. tostring(w6.error) .. ")")
+  T.set_observe_writes(false); T._reset_observed()
+end
+
 os.execute("rm -rf '" .. base .. "'")
 if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end

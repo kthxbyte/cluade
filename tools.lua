@@ -552,6 +552,22 @@ function Tools._stat(path)
   return nil
 end
 
+-- Resolve a path against cwd and collapse the trivial spellings (`//`, `/./`,
+-- a trailing `/`) so the observation registry sees one key per file: reading
+-- "foo" and writing "./foo" must not look like two different files.
+local function _abs_path(cwd, p)
+  if type(p) ~= "string" then return p end
+  if p:sub(1, 1) ~= "/" then p = cwd .. "/" .. p end
+  p = p:gsub("/+", "/")
+  while true do
+    local q = p:gsub("/%./", "/")
+    if q == p then break end
+    p = q
+  end
+  if #p > 1 then p = (p:gsub("/$", "")) end
+  return p
+end
+
 -- Returns an error message when `path` must not be modified, nil otherwise.
 local function _guard_write(path)
   if not observe_writes then return nil end
@@ -860,8 +876,7 @@ function Tools._job_start(cwd, params)
 end
 
 function Tools.execute_read(cwd, params)
-  local path = params.filePath
-  if not path:match("^/") then path = cwd .. "/" .. path end
+  local path = _abs_path(cwd, params.filePath)
   local offset = tonumber(params.offset) or 1
   local limit = tonumber(params.limit) or READ_DEFAULT_LINES
   if offset < 1 then offset = 1 end
@@ -871,7 +886,10 @@ function Tools.execute_read(cwd, params)
   if not text then
     return ({ status = "error", error = tostring(err) }), _token_estimate(tostring(err))
   end
-  if observe_writes then observed[path] = Tools._stat(path) end
+  if observe_writes then
+    local v = Tools._stat(path)
+    if v then observed[path] = v end
+  end
   return ({ status = "ok", output = text }), _token_estimate(text)
 end
 
@@ -882,8 +900,7 @@ function Tools.execute_write(cwd, params)
   if not params.content then
     return ({ status = "error", error = "missing required param: content" }), 10
   end
-  local path = params.filePath
-  if not path:match("^/") then path = cwd .. "/" .. path end
+  local path = _abs_path(cwd, params.filePath)
   local blocked = _guard_write(path)
   if blocked then
     return ({ status = "error", error = blocked }), _token_estimate(blocked)
@@ -892,14 +909,16 @@ function Tools.execute_write(cwd, params)
   if not ok then
     return ({ status = "error", error = err }), _token_estimate(err)
   end
-  if observe_writes then observed[path] = Tools._stat(path) end
+  if observe_writes then
+    local v = Tools._stat(path)
+    if v then observed[path] = v end
+  end
   local result = "wrote " .. path
   return ({ status = "ok", output = result }), _token_estimate(result)
 end
 
 function Tools.execute_edit(cwd, params)
-  local path = params.filePath
-  if not path:match("^/") then path = cwd .. "/" .. path end
+  local path = _abs_path(cwd, params.filePath)
   local blocked = _guard_write(path)
   if blocked then
     return ({ status = "error", error = blocked }), _token_estimate(blocked)
@@ -932,7 +951,10 @@ function Tools.execute_edit(cwd, params)
     return ({ status = "error", error = "cannot write " .. path .. ": " .. tostring(werr) }),
       _token_estimate("write failed")
   end
-  if observe_writes then observed[path] = Tools._stat(path) end
+  if observe_writes then
+    local v = Tools._stat(path)
+    if v then observed[path] = v end
+  end
   local result = "replaced " .. count .. " occurrence(s) in " .. path
   return ({ status = "ok", output = result }), _token_estimate(result)
 end
