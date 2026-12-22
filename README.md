@@ -80,6 +80,7 @@ target hardware has, which is exactly why cluade omits them.
 ```
 /root/cluade/
 ├── cluade.lua       # Entry point, CLI parsing, REPL loop
+├── commands.lua     # REPL slash commands (`Commands.handle`), testable without a terminal
 ├── agent.lua        # Agent loop: LLM interaction, tool orchestration
 ├── loopdetect.lua   # Loop detection (warn-then-stop) for the agent loop
 ├── dangercheck.lua  # Detects catastrophic bash commands (smart permission gate)
@@ -156,7 +157,7 @@ The REPL uses `lineedit.lua` for raw-terminal input:
 - **Bracketed paste**: multi-line blocks pasted in one go (newlines converted to `\n`).
 - **Ctrl+C**: prints `^C` and re-prompts; terminal restored on errors.
 - **Ctrl+D**: on empty line exits the REPL.
-- **Slash commands**: `/help`, `/exit`, `/sessions`, `/resume <id>`, `/new`, `/model <name>`.
+- **Slash commands**: `/help`, `/exit`, `/sessions`, `/resume <id>`, `/new`, `/name <title>`, `/model <name>`. They live in `commands.lua` behind `Commands.handle(line, ctx)`, which takes the live state (`config`, `sessions_dir`, `session`, `out`) and returns `"continue"`, `"exit"`, or `nil` when the line is not a command — so `cluade.lua` keeps only the wiring and the commands are testable without a terminal.
 
 ### 3.5 Status Bar
 

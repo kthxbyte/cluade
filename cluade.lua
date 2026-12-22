@@ -41,68 +41,7 @@ local Agent = require("agent")
 local hostprobe = require("hostprobe")
 local c = require("colors")
 local lineedit = require("lineedit")
-
-local function handle_command(line, config, sessions_dir, session)
-  if line == "/help" then
-    print(c.dim("Commands: /help /exit /sessions /resume <id> /new /name <title> /model <name>"))
-    return "continue"
-  elseif line == "/exit" then
-    print(c.cyan("Exiting..."))
-    return "exit"
-  elseif line == "/sessions" then
-    local sessions = Store.list_sessions(sessions_dir)
-    if #sessions == 0 then
-      print(c.dim("No sessions found."))
-    else
-      for _, s in ipairs(sessions) do
-        print(string.format("%s  %s  %d msgs  %s", s.id, s.title or "(untitled)", s.messages, s.cwd))
-      end
-    end
-    return "continue"
-  elseif line:match("^/resume%s+(.+)$") then
-    local id = line:match("^/resume%s+(.+)$")
-    local ok, loaded = pcall(function() return Store.load_session(sessions_dir, id) end)
-    if not ok or not loaded then
-      print(c.red("Session '" .. id .. "' not found."))
-    else
-      session.id = loaded.id
-      session.messages = loaded.messages or {}
-      session.cwd = loaded.cwd or session.cwd
-      session.title = loaded.title
-      session.model = loaded.model
-      Store.resolve_model(session, config, nil)
-      print(c.cyan("Resumed session " .. id))
-    end
-    return "continue"
-  elseif line == "/new" then
-    -- Reset in memory only; persists when first used (lazy).
-    local new_s = Store.new_session_data(session.cwd or ".")
-    session.id = new_s.id
-    session.messages = {}
-    session.cwd = new_s.cwd
-    session.title = nil
-    session.model = config.model
-    print(c.cyan("New session: " .. new_s.id))
-    return "continue"
-  elseif line:match("^/name%s+(.+)$") then
-    local t = line:match("^/name%s+(.+)$")
-    session.title = t
-    if #(session.messages or {}) > 0 and not config.ephemeral then
-      Store.save_session(sessions_dir, session.id, session)
-    end
-    print(c.cyan("Session titled: " .. t))
-    return "continue"
-  elseif line:match("^/model%s+(.+)$") then
-    local model = line:match("^/model%s+(.+)$")
-    local changed = Store.apply_model(session, config, model)
-    if changed and #(session.messages or {}) > 0 and not config.ephemeral then
-      Store.save_session(sessions_dir, session.id, session)
-    end
-    print(c.cyan("Model set to: " .. model))
-    return "continue"
-  end
-  return nil
-end
+local Commands = require("commands")
 
 local function print_help()
   print([[
@@ -342,7 +281,10 @@ else
       if #line > 0 then
         lineedit.add_history(line)
         if line:sub(1, 1) == "/" then
-          local status = handle_command(line, config, sessions_dir, session)
+          local status = Commands.handle(line, {
+            config = config, sessions_dir = sessions_dir,
+            session = session, agent = agent, out = print,
+          })
           if status == "exit" then return end
         else
           local t0 = os.time()

@@ -1,0 +1,76 @@
+-- REPL slash-commands. Extracted from cluade.lua so the command logic is
+-- testable without a terminal: handle() takes the live state in `ctx` and
+-- returns "continue", "exit", or nil when the line is not a command.
+
+local Store = require("store")
+local c = require("colors")
+
+local Commands = {}
+
+-- ctx = { config, sessions_dir, session, agent, out }
+function Commands.handle(line, ctx)
+  local out = ctx.out or print
+  local config, sessions_dir, session = ctx.config, ctx.sessions_dir, ctx.session
+
+  if line == "/help" then
+    out(c.dim("Commands: /help /exit /sessions /resume <id> /new /name <title> /model <name>"))
+    return "continue"
+  elseif line == "/exit" then
+    out(c.cyan("Exiting..."))
+    return "exit"
+  elseif line == "/sessions" then
+    local sessions = Store.list_sessions(sessions_dir)
+    if #sessions == 0 then
+      out(c.dim("No sessions found."))
+    else
+      for _, s in ipairs(sessions) do
+        out(string.format("%s  %s  %d msgs  %s", s.id, s.title or "(untitled)", s.messages, s.cwd))
+      end
+    end
+    return "continue"
+  elseif line:match("^/resume%s+(.+)$") then
+    local id = line:match("^/resume%s+(.+)$")
+    local ok, loaded = pcall(function() return Store.load_session(sessions_dir, id) end)
+    if not ok or not loaded then
+      out(c.red("Session '" .. id .. "' not found."))
+    else
+      session.id = loaded.id
+      session.messages = loaded.messages or {}
+      session.cwd = loaded.cwd or session.cwd
+      session.title = loaded.title
+      session.model = loaded.model
+      Store.resolve_model(session, config, nil)
+      out(c.cyan("Resumed session " .. id))
+    end
+    return "continue"
+  elseif line == "/new" then
+    -- Reset in memory only; persists when first used (lazy).
+    local new_s = Store.new_session_data(session.cwd or ".")
+    session.id = new_s.id
+    session.messages = {}
+    session.cwd = new_s.cwd
+    session.title = nil
+    session.model = config.model
+    out(c.cyan("New session: " .. new_s.id))
+    return "continue"
+  elseif line:match("^/name%s+(.+)$") then
+    local t = line:match("^/name%s+(.+)$")
+    session.title = t
+    if #(session.messages or {}) > 0 and not config.ephemeral then
+      Store.save_session(sessions_dir, session.id, session)
+    end
+    out(c.cyan("Session titled: " .. t))
+    return "continue"
+  elseif line:match("^/model%s+(.+)$") then
+    local model = line:match("^/model%s+(.+)$")
+    local changed = Store.apply_model(session, config, model)
+    if changed and #(session.messages or {}) > 0 and not config.ephemeral then
+      Store.save_session(sessions_dir, session.id, session)
+    end
+    out(c.cyan("Model set to: " .. model))
+    return "continue"
+  end
+  return nil
+end
+
+return Commands
