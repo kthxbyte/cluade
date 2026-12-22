@@ -428,7 +428,7 @@ DEFS.session_search = {
   type = "function",
   ["function"] = {
     name = "session_search",
-    description = "Search prior cluade sessions for a text match and return the strongest matching message per session (newest first).",
+    description = "Search prior cluade sessions for a text match and return the first matching message per session (newest first).",
     parameters = {
       type = "object",
       properties = {
@@ -492,6 +492,7 @@ local function _read_window(path, offset, limit)
       local numbered = total .. ": " .. text
       if kept > 0 and bytes + #numbered + 1 > READ_MAX_BYTES then
         capped = true
+        break   -- the capped footer prints no total, so stop streaming here
       else
         kept = kept + 1
         bytes = bytes + #numbered + 1
@@ -992,7 +993,10 @@ function Tools.execute_bash(cwd, params)
   end
   local output, exit_code = _run(cmd)
   local result = output or ""
-  if exit_code == 124 then
+  -- 124 is busybox timeout's "the command was killed" status, but only when the
+  -- wrapper was actually in place: a command of its own that exits 124 on a
+  -- host without `timeout` is an ordinary exit code, not a timeout.
+  if exit_code == 124 and _have_timeout() then
     result = result .. "\n[timed out after " .. timeout .. "s]"
   elseif exit_code and exit_code ~= 0 then
     result = result .. "\n[exit code: " .. exit_code .. "]"

@@ -62,7 +62,7 @@ All specs cover the complete flag set:
 | `--init` | — | Write a default config to `~/.cluade/config.json` |
 | `--show-tools-json` | — | Debug: print raw response body and decoded tool calls |
 | `--subagent` | — | Unattended child mode: quiet, ephemeral, ask→deny, dangercheck→deny |
-| `--plan` | — | With `--subagent`: restrict toolset to read-only (read/grep/glob/web_search/web_fetch) |
+| `--plan` | — | Restrict the toolset to read-only (read/grep/glob/web_search/web_fetch/compact/session_search/skill); main agent or subagent |
 | `--quiet` | — | Only the final answer to stdout; progress to stderr |
 | `--no-session` | — | Do not persist a session file |
 | `--help` | `-h` | Show help text and exit |

@@ -168,7 +168,7 @@ The REPL uses `lineedit.lua` for raw-terminal input:
 - **Ctrl+C**: prints `^C` and re-prompts; terminal restored on errors.
 - **Ctrl+D**: on empty line exits the REPL.
 - **Slash commands**: `/help`, `/exit`, `/sessions`, `/resume <id>`, `/new`, `/name <title>`, `/model <name>`, `/todos`, `/plan`, `/goal`, `/compact`, `/search <query>`. They live in `commands.lua` behind `Commands.handle(line, ctx)`, which takes the live state (`config`, `sessions_dir`, `session`, `agent`, `out`) and returns `"continue"`, `"exit"`, or `nil` when the line is not a command — so `cluade.lua` keeps only the wiring and the commands are testable without a terminal. `/todos` prints the session task list (`[status] content` per line) or `No todo list.` when there is none.
-- **`/plan`** toggles plan mode on `config.plan` (`/plan on` / `/plan off` force it): the main agent's toolset becomes read-only (the same `read`/`grep`/`glob`/`web_*`/`compact`/`session_search` set as a plan subagent, §4.8) while the REPL prompt shows `(plan) `.
+- **`/plan`** toggles plan mode on `config.plan` (`/plan on` / `/plan off` force it): the main agent's toolset becomes read-only (the same `read`/`grep`/`glob`/`web_*`/`compact`/`session_search`/`skill` set as a plan subagent, §4.8) while the REPL prompt shows `(plan) `.
 - **`/goal [text|clear]`** sets, shows (`Goal: …` / `No goal set.`) or clears `session.goal`, which the augmentations show back to the model (§4.4). Like `/name`, it saves right away when the session has messages (nothing is written in an ephemeral run); `/new` drops the goal and `/resume` restores the stored one.
 - **`/compact`** asks the running agent to call the `compact` tool right now, reusing the model-driven summarizer instead of duplicating it in the REPL, then saves the session (nothing is written in an ephemeral run).
 - **`/search <query>`** prints the saved sessions whose text matches `query` (case-insensitive, literal, ASCII-only case folding), one per line as `<id>  <title>  [<role>]  <snippet>` (§7.2 `Store.search_sessions`), or `No sessions match: <query>`. It searches the stored session files, so only sessions already saved (every `agent:run()` saves) are matched.
@@ -437,7 +437,7 @@ explicit, operator-controlled knob — fitting for a constrained device.
 
 **Modes** (after opencode's plan/build):
 - `build` (default) — full toolset; can create/edit/delete files unattended.
-- `plan` — read-only toolset (`read`/`grep`/`glob`/`web_*`/`compact`/`session_search`); for research/review.
+- `plan` — read-only toolset (`read`/`grep`/`glob`/`web_*`/`compact`/`session_search`/`skill`); for research/review.
 
 **Plan mode is not subagent-only.** `Agent._tool_names(config)` gates the
 read-only set on `config.plan` alone, so `--plan` on the command line (or the
@@ -512,8 +512,8 @@ wrap it in `extra_body` (that key does nothing).
 
 ### 6.2 Tool Catalog (18 tools)
 
-The plan-mode toolset is `read`, `grep`, `glob`, `web_search`, `web_fetch`, `compact` and
-`session_search` (§4.8). A `--subagent` run drops `subagent`, `ask` and the three job tools,
+The plan-mode toolset is `read`, `grep`, `glob`, `web_search`, `web_fetch`, `compact`,
+`session_search` and `skill` (§4.8). A `--subagent` run drops `subagent`, `ask` and the three job tools,
 and an ephemeral run (`--subagent`/`--no-session`) also drops `set_title` and `todo_write`
 (`Agent._tool_names`).
 
@@ -777,3 +777,5 @@ To add a **new skill**:
 12. **`bash` timeout needs busybox `timeout`** — the wrapper is `timeout N sh -c '<cmd>'`. On a host with no `timeout` binary the command runs unwrapped and unbounded, so a hung command can still wedge the agent (the `timeout` parameter is not applied to background jobs either).
 13. **Read-before-write needs a working `stat -c`** — the guard identifies a file version with `stat -c '%Y %s'` (mtime + size). If `stat` is missing or rejects `-c` (e.g. a BSD userland), `Tools._stat` returns nil, the file looks new, and the guard silently allows the write — the protection degrades without an error. The recorded reads are in memory too, so a read in an earlier cluade run does not count.
 14. **`--subagent` children inherit `observe_writes`** — `config.observe_writes` (default true) is applied by `Agent:init` in the child as well, so a build subagent's first `write`/`edit` to a file that already exists fails with `cannot modify "<path>": file has not been read — read the file, then retry` until it reads the file. Set `observe_writes: false` if unattended children should overwrite freely.
+15. **A spilled *single long line* reads back cut** — the 2000-char per-line cap (§6.3 `read`) applies to a spill file like any other file, and a spill is by definition one long line when it came from a minified bundle or JSON blob. The inline result gets the head (4096) + tail (1024) and the spill path, but re-reading the spill with `read` shows the first 2000 chars of that line plus `... (line truncated to 2000 chars)`: the middle of the line is not retrievable with the `read` tool. Spilled *multi-line* output (the usual case — build logs, test runs) reads back whole, line by line.
+16. **Spill and job logs are bounded at 20 files** — `.cluade/spill` and `.cluade/jobs` each keep only the newest 20 `*.log` files (`_prune_old_logs` in `tools.lua`): every new spill / job start prunes the older ones, and for jobs the sibling `<name>.exit` goes with its log. A spill pointer the model was given earlier can therefore point at a file that no longer exists on a long run. Both directories drop their own `.gitignore` (`*`) so these files stay out of `git status`, but they still occupy disk in the workspace (bounded to ~20 results each).
