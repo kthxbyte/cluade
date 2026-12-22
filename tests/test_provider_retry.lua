@@ -68,4 +68,23 @@ ok(Provider._retryable_curl(28) == true, "curl exit 28 (timeout) is retryable")
 ok(Provider._retryable_curl(56) == true, "curl exit 56 (reset) is retryable")
 ok(Provider._retryable_curl(22) == false, "curl exit 22 (HTTP error) is not retryable")
 
+-- 5. The thinking block rides on the request body by default and a per-call
+--    `thinking = false` drops it (the compaction summarizer asks for that).
+do
+  local captured
+  Provider._round_trip = function(_, body_str)
+    captured = body_str
+    return { content = "ok" }
+  end
+  local p = Provider:new({ model = "m", base_url = "http://x", request_retries = 0 })
+  p:chat({ { role = "user", content = "hi" } }, {}, {})
+  ok(captured and captured:find('"thinking"', 1, true) ~= nil,
+    "a normal request body carries the thinking block")
+  p:chat({ { role = "user", content = "hi" } }, {}, { thinking = false })
+  ok(captured and captured:find('"thinking"', 1, true) == nil,
+    "thinking = false removes the thinking block from the body")
+  ok(captured and captured:find('"reasoning_effort"', 1, true) == nil,
+    "thinking = false also drops reasoning_effort")
+end
+
 if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end

@@ -205,8 +205,8 @@ Feature: Command-line interface
 ```
   When the user runs: cluade --subagent --plan "audit the repo"
   Then the subagent runs read-only:
-    - Toolset limited to: read, grep, glob, web_search, web_fetch
-    - No write, edit, bash, remote_bash, compact, skill, or subagent tools
+    - Toolset limited to: read, grep, glob, web_search, web_fetch, compact, session_search, skill
+    - No write, edit, bash, remote_bash, todo_write, set_title, subagent, ask or job tools
 ```
 
 #### Scenario: Quiet mode flag (standalone)
@@ -879,7 +879,7 @@ Feature: File globbing
   Given /tmp/proj/ contains src/main.lua and src/sub/util.lua
   When the agent calls glob with pattern="/tmp/proj/**/*.lua"
   Then both main.lua and util.lua are listed
-  And the search uses find -name with head -100 cap
+  And the search uses find -name with a 200-result cap (head -200)
 ```
 
 #### Scenario: Relative pattern resolves against path
@@ -897,11 +897,12 @@ Feature: File globbing
   And status is "ok"
 ```
 
-#### Scenario: Results capped at 100
+#### Scenario: Results capped at 200
 ```
   Given a directory contains 200 matching files
   When the agent calls glob
-  Then at most 100 results are returned
+  Then at most 200 results are returned
+  And a full cap appends "(truncated at 200 results; refine the pattern or path)"
 ```
 
 ### Feature: grep tool
@@ -934,11 +935,12 @@ Feature: Pattern search in files
   Then output is "(no matches)"
 ```
 
-#### Scenario: Results capped at 100 lines
+#### Scenario: Results capped at 200 lines
 ```
   Given grep would produce 200 matching lines
   When the agent calls grep
-  Then at most 100 lines are returned (head -100)
+  Then at most 200 lines are returned (head -200)
+  And a full cap appends "(truncated at 200 results; refine the pattern or path)"
 ```
 
 ### Feature: web_search tool
@@ -1121,7 +1123,7 @@ Feature: Child agent delegation
 ```
   When the agent calls subagent with prompt="audit config.lua", mode="plan"
   Then the child is spawned with: <cluade_cmd> --subagent --plan '<prompt>'
-  And the child has only read/grep/glob/web_search/web_fetch tools
+  And the child has only read/grep/glob/web_search/web_fetch/compact/session_search/skill tools
 ```
 
 #### Scenario: Subagent tool unavailable when self_cmd not set
@@ -1809,11 +1811,14 @@ These must hold true regardless of implementation language:
   And all three are set simultaneously (not just one or two)
 ```
 
-### Scenario: --plan without --subagent has no effect
+### Scenario: --plan without --subagent restricts the main agent too
 ```
   When cluade is invoked with --plan but without --subagent
   Then config.plan = true
-  But the toolset is NOT restricted (plan flag only matters inside --subagent mode)
+  And the main agent's toolset is the read-only plan set:
+      read, grep, glob, web_search, web_fetch, compact, session_search, skill
+  And write, edit, bash, todo_write, set_title, subagent, ask and the job tools are absent
+  And the same gate applies inside --subagent mode
 ```
 
 ### Scenario: --quiet without --subagent is standalone
@@ -1867,7 +1872,7 @@ These must hold true regardless of implementation language:
 | --init | — | Write a default config to ~/.cluade/config.json |
 | --show-tools-json | — | Debug: print raw response body + decoded tool_calls + compact view |
 | --subagent | — | Unattended child mode: quiet, no-session, ask→deny, dangercheck→deny |
-| --plan | — | With --subagent: read-only toolset (read/grep/glob/web_search/web_fetch) |
+| --plan | — | Read-only toolset (read/grep/glob/web_search/web_fetch/compact/session_search/skill); main agent or subagent |
 | --quiet | — | Only the final answer to stdout; progress to stderr |
 | --no-session | — | Do not persist a session file |
 | --help | -h | Show help text and exit |

@@ -80,6 +80,36 @@ do
   ok(count(r2.output) > 0, "grep include *.lua matches the .lua files")
 end
 
+-- bash: a workdir carrying a single quote survives the nested escaping of
+-- `cd '<dir>'` inside `timeout N sh -c '<...>'` (quote -> '\'' -> double escape).
+local qdir = base .. "/it's here"
+os.execute("mkdir -p '" .. qdir:gsub("'", "'\\''") .. "'")
+do
+  local r = T.execute(base, "bash", { command = "pwd", workdir = qdir })
+  ok(r.status == "ok", "bash in a dir with a single quote succeeds")
+  ok(tostring(r.output):find("it's here", 1, true) ~= nil,
+    "pwd reports the quoted workdir (" .. tostring(r.output) .. ")")
+end
+
+-- background jobs: the same quote must survive the job launcher's own
+-- sh -c '<cd ...>' wrapping.
+do
+  local r = T.execute(base, "bash", {
+    command = "echo quoted-ok", workdir = qdir, run_in_background = true,
+  })
+  ok(r.status == "ok", "a background job in a dir with a single quote starts")
+  local id = tostring(r.output):match("(job%-%d+)")
+  ok(id ~= nil, "the job start output carries a job id (" .. tostring(r.output) .. ")")
+  if id then
+    local o = T.execute(base, "job_output", { job_id = id, wait = 5 })
+    ok(tostring(o.output):find("quoted-ok", 1, true) ~= nil,
+      "the job ran in the quoted workdir (" .. tostring(o.output) .. ")")
+    ok(tostring(o.output):find("[status: exited 0]", 1, true) ~= nil,
+      "the job exited cleanly (" .. tostring(o.output) .. ")")
+  end
+  T._reset_jobs()
+end
+
 os.execute('rm -rf "' .. base .. '"')
 
 if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end

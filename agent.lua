@@ -14,6 +14,47 @@ local Agent = {}
 -- its first run, not only on the next replay.
 Agent.repair_tool_history = Store.repair_tool_history
 
+-- Old tool results are the cheapest context to give back: when the context is
+-- over its threshold every role="tool" history entry over PRUNE_THRESHOLD keeps
+-- its head and tail, deterministically, with no model call. When the entry is
+-- the JSON result envelope the cut goes on `output` so the message stays valid
+-- JSON. The marker makes a second pass a no-op.
+Agent.PRUNE_THRESHOLD = 8192
+Agent.PRUNE_HEAD = 4096
+Agent.PRUNE_TAIL = 1024
+Agent.PRUNE_MARK = "\n\n[... tool result middle pruned ...]\n\n"
+
+local function _prune_text(text)
+  if type(text) ~= "string" or #text <= Agent.PRUNE_THRESHOLD then return text, false end
+  if text:find(Agent.PRUNE_MARK, 1, true) then return text, false end
+  return text:sub(1, Agent.PRUNE_HEAD) .. Agent.PRUNE_MARK .. text:sub(-Agent.PRUNE_TAIL), true
+end
+
+function Agent.prune_tool_results(messages)
+  local pruned = 0
+  for _, m in ipairs(messages) do
+    if m.role == "tool" and type(m.content) == "string"
+      and #m.content > Agent.PRUNE_THRESHOLD then
+      local ok, parsed = pcall(json.decode, m.content)
+      if ok and type(parsed) == "table" and type(parsed.output) == "string" then
+        local cut, did = _prune_text(parsed.output)
+        if did then
+          parsed.output = cut
+          m.content = json.encode(parsed)
+          pruned = pruned + 1
+        end
+      else
+        local cut, did = _prune_text(m.content)
+        if did then
+          m.content = cut
+          pruned = pruned + 1
+        end
+      end
+    end
+  end
+  return pruned
+end
+
 -- Render a tool call for --show-tools-json: "<name> <raw arguments>". The
 -- arguments string is shown verbatim (it's the JSON the model emitted), so a
 -- malformed or oddly-shaped payload is visible before cluade parses it.
@@ -93,23 +134,27 @@ function Agent._format_tools_debug(response)
 end
 
 -- The toolset for a run. A subagent never receives the `subagent` tool, so
--- recursion is capped at depth 1 by construction (no counter needed). A plan
--- subagent is read-only by toolset; a build subagent keeps the full set (minus
--- subagent) so it can create/edit/delete files unattended.
+-- recursion is capped at depth 1 by construction (no counter needed). Plan mode
+-- (--plan, the REPL /plan command, or a plan subagent) is read-only by toolset:
+-- no write, edit or bash. A build subagent keeps the full set (minus subagent)
+-- so it can create/edit/delete files unattended.
 function Agent._tool_names(config)
   config = config or {}
-  if config.subagent and config.plan then
-    return { "read", "grep", "glob", "web_search", "web_fetch" }
+  if config.plan then
+    return { "read", "grep", "glob", "web_search", "web_fetch", "compact", "session_search", "skill" }
   end
   local names = { "read", "write", "edit", "bash", "glob", "grep",
-    "web_search", "web_fetch", "compact", "skill", "subagent", "ask", "set_title" }
+    "web_search", "web_fetch", "compact", "skill", "subagent", "ask", "set_title",
+    "todo_write", "job_output", "job_kill", "job_list", "session_search" }
   -- `subagent`/`ask` need a human, so they're dropped in an unattended --subagent
-  -- run; `set_title` needs a persisted session, so it's dropped in any ephemeral
-  -- run (--subagent or --no-session).
+  -- run; the job tools belong to this process's registry, absent in a child;
+  -- `set_title`/`todo_write` write to a persisted session, so they're dropped in
+  -- any ephemeral run (--subagent or --no-session).
   local out = {}
   for _, n in ipairs(names) do
-    local drop = ((n == "subagent" or n == "ask") and config.subagent)
-      or (n == "set_title" and config.ephemeral)
+    local drop = ((n == "subagent" or n == "ask" or n == "job_output" or n == "job_kill"
+      or n == "job_list") and config.subagent)
+      or ((n == "set_title" or n == "todo_write") and config.ephemeral)
     if not drop then out[#out + 1] = n end
   end
   return out
@@ -167,6 +212,10 @@ function Agent:init(config, cwd)
   if type(config.permissions) == "table" then
     self.tools.set_permissions(config.permissions)
   end
+  if config.observe_writes ~= nil then
+    self.tools.set_observe_writes(config.observe_writes)
+  end
+  if config.sessions_dir then self.tools.set_sessions_dir(config.sessions_dir) end
   return self
 end
 
@@ -212,10 +261,27 @@ end
 -- from this marker onward is regenerated each run, so it never accumulates.
 local AUGMENT_MARK = "\n\n-- cluade session context (rebuilt each turn) --\n\n"
 
--- The per-turn additions to the system message: the available-skills list and
--- the ./CLAUDE.md instructions. Recomputed fresh every run so they appear
--- exactly once regardless of how many turns or resumes a session has had.
-function Agent:_augmentations(want_title)
+-- Steps an open todo list may stay unchanged before the model is nudged to
+-- reconcile it. A seam: tests lower it.
+Agent.TODO_NUDGE_STEPS = 16
+
+-- One "[status] content" line per item. Public and guarded: session.todos can
+-- come from a hand-edited or corrupt session file, so a missing status or
+-- content must render as a placeholder instead of raising. Shared by the
+-- per-turn augmentations, the run-loop nudge and the REPL /todos command.
+function Agent._todo_lines(todos)
+  local lines = {}
+  for _, t in ipairs(todos or {}) do
+    lines[#lines + 1] = "[" .. tostring(t.status or "pending") .. "] " .. tostring(t.content or "")
+  end
+  return table.concat(lines, "\n")
+end
+
+-- The per-turn additions to the system message: the available-skills list, the
+-- ./CLAUDE.md instructions, and the session goal/todo list when set. Recomputed
+-- fresh every turn so they appear exactly once regardless of how many turns or
+-- resumes a session has had. `session` is optional (older callers pass none).
+function Agent:_augmentations(want_title, session)
   local parts = {}
   local skills = self.tools._scan_skills and self.tools._scan_skills() or {}
   if #skills > 0 then
@@ -227,7 +293,19 @@ function Agent:_augmentations(want_title)
   end
   local instructions = self:_read_instructions()
   if instructions then parts[#parts + 1] = instructions end
-  if want_title then
+  if session and type(session.goal) == "string" and #session.goal > 0 then
+    parts[#parts + 1] = "Current goal (keep working toward it until the user changes or clears it):\n"
+      .. session.goal
+  end
+  -- Plan mode removes set_title and todo_write from the toolset, so nudging the
+  -- model toward them would point at tools it does not have.
+  local plan = self.config and self.config.plan
+  local ephemeral = self.config and self.config.ephemeral
+  if not plan and not ephemeral and session and type(session.todos) == "table" and #session.todos > 0 then
+    parts[#parts + 1] = "Current todo list (update it with todo_write, passing the complete replacement array):\n"
+      .. Agent._todo_lines(session.todos)
+  end
+  if want_title and not plan then
     parts[#parts + 1] = "Name this session: once its purpose is clear (after a message or two), call set_title once with a concise 3-6 word title. Decide it yourself; don't ask."
   end
   return table.concat(parts, "\n\n")
@@ -318,11 +396,17 @@ function Agent._git(dir, args)
 end
 
 -- Cheap, current session facts for the runtime-context reminder. Deterministic
--- seams (`_abspath`, `_has_git`, `_git`) keep it testable; date is day-granular
--- so an ordinary turn does not churn the prefix.
+-- seams (`_abspath`, `_has_git`, `_git`) keep it testable. The snapshot includes
+-- the clock time, so it is no longer day-granular; the run loop still diffs it
+-- against `session.runtime_context`, so a reminder is only re-emitted when the
+-- clock text (or another fact) changes.
 function Agent._runtime_body(cwd, model)
   local dir = Agent._abspath(cwd)
-  local lines = { "Working directory: " .. dir, "Date: " .. os.date("%Y-%m-%d") }
+  local lines = {
+    "Working directory: " .. dir,
+    "Date: " .. os.date("%Y-%m-%d"),
+    "Time: " .. os.date("%H:%M"),
+  }
   if model and #model > 0 then lines[#lines + 1] = "Model: " .. model end
   if Agent._has_git(dir) then
     local branch = Agent._git(dir, "rev-parse --abbrev-ref HEAD")
@@ -344,6 +428,170 @@ function Agent._runtime_message(body, had_previous)
     or "The following information describes your current session:"
   local escaped = body:gsub("</system%-reminder%s*>", "<\\/system-reminder>")
   return "<system-reminder>\n" .. intro .. "\n\n" .. escaped .. "\n</system-reminder>"
+end
+
+-- === history compaction ===
+-- Automatic compaction: the oldest span is summarized by the model in a separate
+-- request and replaced by a system checkpoint; the newest tail is retained
+-- verbatim. Deterministic seams (_retain_start, _span_for_summary) keep it
+-- testable without a provider.
+Agent.COMPACT_PREAMBLE = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint."
+Agent.COMPACT_SYSTEM_PROMPT = table.concat({
+  "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.",
+  "- Current progress and key decisions made",
+  "- Important context, constraints, or user preferences",
+  "- What remains to be done (clear next steps)",
+  "- Any critical data, examples, or references needed to continue",
+  "Be concise, structured, and focused on helping the next LLM seamlessly continue the work.",
+  "- Output only the checkpoint text: do not call any tool.",
+  "- If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.",
+}, "\n")
+
+local function _msg_tokens(m)
+  return math.floor(#json.encode(m) / 3.5)
+end
+Agent._msg_tokens = _msg_tokens
+
+function Agent._messages_tokens(messages)
+  local total = 0
+  for _, m in ipairs(messages) do total = total + _msg_tokens(m) end
+  return total
+end
+
+-- Index of the first message to keep verbatim so the tail fits in
+-- `retain_tokens`. Never leaves a role="tool" message without the assistant
+-- tool_calls that produced it: a cut on a tool result moves back to that call.
+function Agent._retain_start(messages, retain_tokens)
+  local i = #messages
+  local acc = 0
+  while i > 1 and acc + _msg_tokens(messages[i]) <= retain_tokens do
+    acc = acc + _msg_tokens(messages[i])
+    i = i - 1
+  end
+  local start = i + 1
+  if start > #messages then start = #messages end
+  while start > 2 and messages[start].role == "tool" do
+    start = start - 1
+  end
+  return start
+end
+
+-- Serialize the span for the summarizer within `budget_chars`, newest messages
+-- first, capping any single message, and noting how many were left out. Keeps
+-- the summary request itself inside the context window.
+function Agent._span_for_summary(span, budget_chars)
+  local picked, used = {}, 0
+  for i = #span, 1, -1 do
+    local text = json.encode(span[i])
+    local room = budget_chars - used
+    if room <= 200 then break end
+    if #text > 4000 then text = text:sub(1, 4000) .. "... [truncated]" end
+    if #text > room then text = text:sub(1, room) .. "... [truncated]" end
+    table.insert(picked, 1, text)
+    used = used + #text
+  end
+  local omitted = #span - #picked
+  if omitted > 0 then
+    table.insert(picked, 1, "[... " .. omitted .. " earlier messages omitted for length]")
+  end
+  return table.concat(picked, "\n")
+end
+
+-- Providers report an over-window request in prose, not a stable code. These
+-- patterns cover the common wordings (OpenAI, DeepSeek, Anthropic, Gemini,
+-- gateways) and require context/prompt wording: a bare "too long" or "too many
+-- tokens" is timeout or rate-limit prose, which compaction cannot fix.
+local CONTEXT_ERROR_PATTERNS = {
+  "context[%s_%-]*length", "context[%s_%-]*window", "maximum context", "max context",
+  "prompt[%s_]+is[%s_]+too[%s_]+long", "prompt[%s_]+too[%s_]+long",
+  "input[%s_]+is[%s_]+too[%s_]+long", "input[%s_]+too[%s_]+long",
+  "request[%s_]+is[%s_]+too[%s_]+long",
+  "exceed%a*[%s_]+the[%s_]+maximum[%s_]+number[%s_]+of[%s_]+tokens",
+  "exceed%a*[%s_]+the[%s_]+maximum[%s_]+tokens",
+  "exceed%a*[%s_]+the[%s_]+max[%s_]+tokens",
+  "exceed%a*[%s_]+the[%s_]+allowed[%s_]+tokens",
+  "exceed%a*[%s_]+the[%s_]+supported[%s_]+tokens",
+  "reduce[%s_]+the[%s_]+length[%s_]+of[%s_]+the[%s_]+messages",
+}
+
+function Agent._is_context_error(err)
+  if type(err) ~= "string" then return false end
+  local s = err:lower()
+  for _, p in ipairs(CONTEXT_ERROR_PATTERNS) do
+    if s:find(p) then return true end
+  end
+  return false
+end
+
+-- Summarize messages[2 .. start-1] into a checkpoint spliced into the system
+-- message and keep messages[start..#] verbatim. Returns new_messages, or nil,
+-- reason when there is nothing to compact, the summary call failed, or the
+-- result would not shrink the history.
+function Agent:compact_history(llm, messages, opts)
+  opts = opts or {}
+  local config = self.config
+  local limit = config.context_limit or 200000
+  local retain_tokens = opts.retain_tokens
+    or math.floor(limit * (opts.retain_ratio or config.compact_retain_ratio or 0.16))
+  if #messages < 4 then return nil, "no compactable history yet" end
+  local start = Agent._retain_start(messages, retain_tokens)
+  local span = {}
+  for i = 2, start - 1 do span[#span + 1] = messages[i] end
+  if #span == 0 then return nil, "no compactable history yet" end
+
+  -- A previous checkpoint lives in the persistent base (before the augmentation
+  -- marker). Collapse it down to the original base prompt so repeated
+  -- compactions replace the old checkpoint instead of stacking them, and hand
+  -- the old summary to the summarizer so still-true facts can be merged.
+  local sys = messages[1].content
+  local mark = sys:find(AUGMENT_MARK, 1, true)
+  local base = mark and sys:sub(1, mark - 1) or sys
+  local earlier = base:match("<compacted%-summary>%s*(.-)%s*</compacted%-summary>")
+  if earlier then
+    local p = base:find(Agent.COMPACT_PREAMBLE, 1, true)
+    if p then
+      base = (base:sub(1, p - 1):gsub("%s+$", ""))
+    else
+      base = (base:gsub("<compacted%-summary>.-</compacted%-summary>", ""):gsub("%s+$", ""))
+    end
+  end
+
+  local budget = math.floor(limit * 0.5 * 3.5) - #(earlier or "")
+  if budget < 1000 then budget = 1000 end
+  local user_content = "Conversation span to condense (one JSON message per line):\n\n"
+    .. Agent._span_for_summary(span, budget) .. "\n\nProduce the checkpoint summary now."
+  if earlier then
+    user_content = "Earlier checkpoint summary (merge facts that are still true into the new summary instead of copying them forward):\n<compacted-summary>\n"
+      .. earlier .. "\n</compacted-summary>\n\n" .. user_content
+  end
+  local req = {
+    { role = "system", content = Agent.COMPACT_SYSTEM_PROMPT },
+    { role = "user", content = user_content },
+  }
+  local resp, err = llm:chat(req, nil, {
+    max_tokens = config.compact_max_tokens or 2048,
+    timeout = config.request_timeout or 600,
+    -- The summary is a plain handoff note: thinking tokens would only eat into
+    -- the budget and can push the summary itself past max_tokens.
+    thinking = false,
+  })
+  if not resp then return nil, "summary request failed: " .. tostring(err) end
+  if resp.finish_reason == "length" or resp.finish_reason == "max_tokens" then
+    return nil, "the summary was truncated"
+  end
+  local summary = (resp.content or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  if #summary == 0 then return nil, "summary was empty" end
+
+  local new_system = base .. "\n\n" .. Agent.COMPACT_PREAMBLE
+    .. "\n<compacted-summary>\n" .. summary .. "\n</compacted-summary>"
+  local aug = self:_augmentations(opts.want_title, opts.session)
+  if #aug > 0 then new_system = new_system .. AUGMENT_MARK .. aug end
+  local new_messages = { { role = "system", content = new_system } }
+  for i = start, #messages do new_messages[#new_messages + 1] = messages[i] end
+  if Agent._messages_tokens(new_messages) >= Agent._messages_tokens(messages) then
+    return nil, "the summary would not shrink the context"
+  end
+  return new_messages
 end
 
 function Agent:run(session, input)
@@ -383,7 +631,7 @@ function Agent:run(session, input)
   local content = messages[1].content
   local mark = content:find(AUGMENT_MARK, 1, true)
   local base = mark and content:sub(1, mark - 1) or content
-  local aug = self:_augmentations((not self.config.ephemeral) and (not session.title or session.title == ""))
+  local aug = self:_augmentations((not self.config.ephemeral) and (not session.title or session.title == ""), session)
   messages[1].content = (#aug > 0) and (base .. AUGMENT_MARK .. aug) or base
 
   if input then
@@ -422,13 +670,44 @@ function Agent:run(session, input)
   local stopped_reason = "limit"
   local last_step = 0
   local detector = LoopDetect.new()
+  local todo_steps = 0
+  -- Context size at which auto-compaction last refused. A refusal (the summary
+  -- call failed, or would not shrink the history) is not worth re-asking on
+  -- every step: skip until the context has grown by 10%.
+  local compact_refused_at = nil
   for step = 1, self.config.max_steps do
     last_step = step
     io.write(c.step("[step " .. step .. "] thinking..."))
     io.flush()
 
     local t0 = os.time()
-    local response, err = llm:chat(messages, tool_defs, { timeout = self.config.request_timeout or 600, max_tokens = self.config.max_tokens or 131072 })
+    local response, err
+    local overflow_left = tonumber(self.config.overflow_retries)
+    if overflow_left == nil then overflow_left = 1 end
+    repeat
+      response, err = llm:chat(messages, tool_defs, { timeout = self.config.request_timeout or 600, max_tokens = self.config.max_tokens or 131072 })
+      local retry = false
+      if not response and Agent._is_context_error(err) and overflow_left > 0 then
+        overflow_left = overflow_left - 1
+        -- Maximum reduction: keep only the last message, summarize the rest.
+        local new, cerr = self:compact_history(llm, messages, {
+          retain_tokens = 0,
+          session = session,
+          want_title = (not self.config.ephemeral) and (not session.title or session.title == ""),
+        })
+        if new then
+          messages = new
+          last_prompt_tokens = nil
+          session.runtime_context = nil
+          io.write(c.yellow("\n[context overflow: compacted the history, retrying]") .. "\n")
+          retry = true
+        else
+          io.write(c.yellow("\n[context overflow: could not compact the history: "
+            .. tostring(cerr) .. "]") .. "\n")
+        end
+      end
+      if not retry then break end
+    until false
     local elapsed = os.time() - t0
 
     if not response then
@@ -551,7 +830,7 @@ function Agent:run(session, input)
           -- Re-add the per-turn augmentations so the steps remaining in this run
           -- still see the ./CLAUDE.md instructions and skills list. Using the
           -- marker keeps the next turn's rebuild idempotent (no duplication).
-          local aug = self:_augmentations((not self.config.ephemeral) and (not session.title or session.title == ""))
+          local aug = self:_augmentations((not self.config.ephemeral) and (not session.title or session.title == ""), session)
           if #aug > 0 then compact_msg = compact_msg .. AUGMENT_MARK .. aug end
           local new_messages = {
             { role = "system", content = compact_msg },
@@ -560,14 +839,21 @@ function Agent:run(session, input)
           new_messages[#new_messages + 1] = messages[#messages]
           messages = new_messages
           -- The retained reminder was just dropped from history; re-emit it on
-          -- the next run so the model does not lose the session facts.
+          -- the next run so the model does not lose the session facts. The
+          -- measured prompt size describes the pre-compaction history too.
           session.runtime_context = nil
+          last_prompt_tokens = nil
           io.write(c.step("[Compacted: context freed for next task]") .. "\n")
         end
 
         if name == "set_title" and result.status == "titled" then
           -- Set-once: the first title (model's, or a later snippet) sticks.
           if not session.title or session.title == "" then session.title = result.title end
+        end
+
+        if name == "todo_write" and type(result.todos) == "table" then
+          session.todos = result.todos
+          todo_steps = 0
         end
       end
 
@@ -606,8 +892,67 @@ function Agent:run(session, input)
     local threshold = self.config.compact_threshold or 0.85
     local est = last_prompt_tokens or _estimate_total()
     if est > context_limit * threshold then
-      io.write(string.format("\n" .. c.step("[context at %d%% (%d/%d). Consider compacting.]") .. "\n",
-        math.floor(est / context_limit * 100), est, context_limit))
+      local pruned = Agent.prune_tool_results(messages)
+      if pruned > 0 then
+        est = _estimate_total()
+        io.write(c.step(string.format(
+          "[pruned %d old tool results: context now ~%d tokens]", pruned, est)) .. "\n")
+      end
+      local backed_off = compact_refused_at and est < compact_refused_at * 1.1
+      if est > context_limit * threshold and not backed_off
+        and self.config.auto_compact ~= false then
+        local before = Agent._messages_tokens(messages)
+        local new, cerr = self:compact_history(llm, messages, {
+          session = session,
+          want_title = (not self.config.ephemeral) and (not session.title or session.title == ""),
+        })
+        if new then
+          messages = new
+          last_prompt_tokens = nil
+          session.runtime_context = nil
+          compact_refused_at = nil
+          local after = Agent._messages_tokens(messages)
+          io.write(c.step(string.format(
+            "[auto-compact: context reduced from ~%d to ~%d tokens]", before, after)) .. "\n")
+        else
+          compact_refused_at = est
+          io.write(c.step(string.format("[auto-compact skipped: %s]", tostring(cer))) .. "\n")
+        end
+        est = Agent._messages_tokens(messages)
+      end
+      if est > context_limit * threshold then
+        io.write(string.format("\n" .. c.step("[context at %d%% (%d/%d). Consider compacting.]") .. "\n",
+          math.floor(est / context_limit * 100), est, context_limit))
+      end
+    end
+
+    -- A todo list with open items that the model has not touched for a while
+    -- drifts out of date: remind it to reconcile the list, in band, so the
+    -- reminder never leaves the history and stays replayable.
+    if not self.config.plan and not self.config.ephemeral
+      and type(session.todos) == "table" and #session.todos > 0 then
+      local open = false
+      for _, t in ipairs(session.todos) do
+        if t.status ~= "completed" then open = true end
+      end
+      if open then
+        todo_steps = todo_steps + 1
+        if todo_steps >= Agent.TODO_NUDGE_STEPS then
+          todo_steps = 0
+          messages[#messages + 1] = { role = "user", content =
+            "<system-reminder>\nAn open task list has remained unchanged while the work continued. "
+            .. "Reconcile it with actual progress before proceeding when the list is still useful. "
+            .. "Invoke `todo_write` with `todos` set to the entire replacement array: move finished work "
+            .. "to `completed` as soon as it finishes, mark work currently underway `in_progress`, and "
+            .. "leave later work `pending`. Rebuild the array when its items no longer match the task. "
+            .. "If tracking adds no value, clear the recorded list with `todos: []`. Keep this "
+            .. "maintenance note out of the response to the user.\n\nCurrent todo list:\n"
+            .. Agent._todo_lines(session.todos) .. "\n</system-reminder>" }
+          io.write(c.step("[todo nudge: list unchanged for " .. Agent.TODO_NUDGE_STEPS .. " steps]") .. "\n")
+        end
+      else
+        todo_steps = 0
+      end
     end
   end
 
