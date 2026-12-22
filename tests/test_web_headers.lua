@@ -53,7 +53,7 @@ else
 
   local r = T.execute("/tmp", "web_fetch", { url = "http://127.0.0.1:" .. port .. "/page" })
   ok(r.status == "ok", "web_fetch succeeds against the local listener")
-  ok(r.output == "hello", "the response body arrives intact")
+  ok(r.output:find("hello$") ~= nil, "the response body arrives intact")
 
   local rf = io.open(reqf, "r")
   local seen = rf and rf:read("*a") or ""

@@ -110,7 +110,7 @@ end
 if type(T._http_get) == "function" then
   with_stub(function()
     local r = T.execute("/tmp", "web_fetch", { url = "https://example.org/" })
-    ok(r.status == "ok" and r.output == "hello world", "web_fetch returns the body")
+    ok(r.status == "ok" and r.output:find("hello world", 1, true) ~= nil, "web_fetch returns the body")
   end, function() return "hello world" end)
 
   with_stub(function()
