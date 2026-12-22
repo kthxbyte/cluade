@@ -531,6 +531,42 @@ local function _write_file(path, content)
   return true
 end
 
+-- === read-before-write observation ===
+-- Off at the tool level (direct Tools.execute callers and unit tests keep
+-- working); Agent:init turns it on from config.observe_writes (default true).
+-- A file version is `stat -c '%Y %s'` (mtime + size); the registry is in memory.
+local observe_writes = false
+local observed = {}
+
+function Tools.set_observe_writes(on) observe_writes = on and true or false end
+function Tools._reset_observed() observed = {} end
+
+-- Version string of a file, or nil when it does not exist. A seam: tests can
+-- stub it. A non-existent path is legal to create.
+function Tools._stat(path)
+  local f = io.popen("stat -c '%Y %s' " .. _shell_escape(path) .. " 2>/dev/null")
+  if not f then return nil end
+  local line = f:read("*l")
+  f:close()
+  if line and #line > 0 then return line end
+  return nil
+end
+
+-- Returns an error message when `path` must not be modified, nil otherwise.
+local function _guard_write(path)
+  if not observe_writes then return nil end
+  local version = Tools._stat(path)
+  if not version then return nil end           -- new file: creating it is fine
+  local seen = observed[path]
+  if not seen then
+    return 'cannot modify "' .. path .. '": file has not been read — read the file, then retry'
+  end
+  if seen ~= version then
+    return 'cannot modify "' .. path .. '": file changed since it was last read — re-read the file, then retry'
+  end
+  return nil
+end
+
 -- Lua 5.1's popen:close() reports only success/failure, never the child's exit
 -- status, so the status is echoed after the command and parsed back out (the
 -- same trick _http_get uses for curl). The subshell keeps an `exit` in the
@@ -835,6 +871,7 @@ function Tools.execute_read(cwd, params)
   if not text then
     return ({ status = "error", error = tostring(err) }), _token_estimate(tostring(err))
   end
+  if observe_writes then observed[path] = Tools._stat(path) end
   return ({ status = "ok", output = text }), _token_estimate(text)
 end
 
@@ -847,10 +884,15 @@ function Tools.execute_write(cwd, params)
   end
   local path = params.filePath
   if not path:match("^/") then path = cwd .. "/" .. path end
+  local blocked = _guard_write(path)
+  if blocked then
+    return ({ status = "error", error = blocked }), _token_estimate(blocked)
+  end
   local ok, err = _write_file(path, params.content)
   if not ok then
     return ({ status = "error", error = err }), _token_estimate(err)
   end
+  if observe_writes then observed[path] = Tools._stat(path) end
   local result = "wrote " .. path
   return ({ status = "ok", output = result }), _token_estimate(result)
 end
@@ -858,6 +900,10 @@ end
 function Tools.execute_edit(cwd, params)
   local path = params.filePath
   if not path:match("^/") then path = cwd .. "/" .. path end
+  local blocked = _guard_write(path)
+  if blocked then
+    return ({ status = "error", error = blocked }), _token_estimate(blocked)
+  end
   local content, err = _read_file(path)
   if not content then
     return ({ status = "error", error = err }), _token_estimate(err)
@@ -881,7 +927,12 @@ function Tools.execute_edit(cwd, params)
     content = content:sub(1, start - 1) .. new_str .. content:sub(finish + 1)
     count = 1
   end
-  _write_file(path, content)
+  local wrote, werr = _write_file(path, content)
+  if not wrote then
+    return ({ status = "error", error = "cannot write " .. path .. ": " .. tostring(werr) }),
+      _token_estimate("write failed")
+  end
+  if observe_writes then observed[path] = Tools._stat(path) end
   local result = "replaced " .. count .. " occurrence(s) in " .. path
   return ({ status = "ok", output = result }), _token_estimate(result)
 end

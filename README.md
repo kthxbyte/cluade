@@ -497,9 +497,9 @@ wrap it in `extra_body` (that key does nothing).
 
 **`read`**: Streams the file line by line and returns a window of it, each line prefixed with `N: ` (line numbers for precise `edit` targets). `offset` (1-based, default 1) picks the first line; `limit` defaults to 500 and is clamped to 2000. The window also stops early at 32 KB, and any line longer than 2000 chars is cut and marked `... (line truncated to 2000 chars)`, so a minified bundle or a huge log cannot flood the context. A footer reports the range and how to continue: `(Showing lines 1-500 of 2000. Use offset=501 to continue.)`, `(Output capped. Showing lines 1-63. Use offset=64 to continue.)` when the byte cap stops it, or `(End of file - total 2000 lines)` at the end (an empty file yields `(End of file - total 0 lines)`). An `offset` past EOF is an error naming the offset and the line count.
 
-**`write`**: Creates parent directories, writes content. Returns `"wrote <path>"`.
+**`write`**: Creates parent directories, writes content. Returns `"wrote <path>"`. With `observe_writes` on (§9) overwriting an *existing* file needs a prior `read` of it in this process and is refused when the file changed since that read (its `stat -c '%Y %s'` — mtime + size — moved): `cannot modify "<path>": file has not been read — read the file, then retry` or `cannot modify "<path>": file changed since it was last read — re-read the file, then retry`. Creating a new file is always allowed, and a successful write refreshes the recorded version. The registry lives in memory (`Tools._reset_observed()` clears it), so a read in an earlier cluade run does not count.
 
-**`edit`**: Reads file, finds `oldString` (plain match). If `replaceAll=true`, does `gsub` with pattern-escaped old string. Otherwise requires exactly one match. Overwrites file.
+**`edit`**: Reads file, finds `oldString` (plain match). If `replaceAll=true`, does `gsub` with pattern-escaped old string. Otherwise requires exactly one match. Overwrites file, and reports a failed write (`cannot write <path>: <err>`) instead of ignoring it. It is gated by the same read-before-write guard as `write` — the check runs before the file is read, so a refused edit leaves it untouched, and a failed edit (missing or ambiguous `oldString`) does not invalidate the observation.
 
 **`bash`**: `cd <workdir> && <command>`, captures stdout+stderr, appends `[exit code: N]` on non-zero exit. `timeout` (seconds) bounds the command — default 120, clamped to 1–3600 — and is applied by wrapping the command in busybox `timeout N sh -c '<cmd>'`, since a blocking `io.popen` from Lua 5.1 has no other way out: without it a hung command wedges the whole agent. A command killed by that wrapper reports `[timed out after Ns]` instead of `[exit code: 124]`. On a host with no `timeout` binary the command runs unwrapped (unbounded) rather than failing. `run_in_background = true` starts the command as a detached job instead and returns `started background job <id> (pid <pid>)` immediately (§6.3 `job_output`); the `timeout` is not applied to a background job. Output size is no longer bash's own business: like every tool but `read`, an oversized result goes through the shared spill (§6.1 item 4).
 
@@ -586,6 +586,7 @@ No Python, no Node.js, no LuaSocket, no systemd — intentionally minimal.
   "compact_retain_ratio": 0.16,
   "compact_max_tokens": 2048,
   "overflow_retries": 1,
+  "observe_writes": true,
   "permissions": {
     "bash": "allow",
     "write": "allow"
@@ -607,6 +608,17 @@ the output of the checkpoint summary request. All three are persisted by
 `overflow_retries` (default `1`) is the number of times the agent compacts the
 history aggressively and retries the same step after a provider
 context-length error (§13); `0` disables the retry.
+
+`observe_writes` (default `true`) turns on read-before-write for `write` and
+`edit` (§6.3): modifying an existing file requires a prior `read` in the same
+process and fails when the file changed on disk since then (compared by `stat`'s
+mtime + size), with the messages `cannot modify "<path>": file has not been read
+— read the file, then retry` / `… file changed since it was last read — re-read
+the file, then retry`. Creating a new file is always allowed, and the agent's own
+writes refresh the recorded version. `Agent:init` applies the setting; the
+tool-level default inside `tools.lua` is off, so direct `Tools.execute` callers
+and unit tests are unaffected. Set it to `false` to drop the guard. It is
+persisted by `Store.save_config`.
 
 For how `thinking` / `reasoning_effort` / `max_tokens` actually reach the API
 (and why there is no `extra_body`), see §5.1. Unrecognized config keys are loaded

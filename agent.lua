@@ -212,6 +212,9 @@ function Agent:init(config, cwd)
   if type(config.permissions) == "table" then
     self.tools.set_permissions(config.permissions)
   end
+  if config.observe_writes ~= nil then
+    self.tools.set_observe_writes(config.observe_writes)
+  end
   if config.sessions_dir then self.tools.set_sessions_dir(config.sessions_dir) end
   return self
 end
