@@ -398,6 +398,15 @@ Tools.READ_MAX_LINE_CHARS = READ_MAX_LINE_CHARS
 local SEARCH_LIMIT = 200
 Tools.SEARCH_LIMIT = SEARCH_LIMIT
 
+-- Append the truncation notice when the result fills the cap.
+local function _notice_if_capped(result)
+  local n = select(2, result:gsub("\n", ""))
+  if result ~= "(no matches)" and n >= SEARCH_LIMIT then
+    return result .. "(truncated at " .. SEARCH_LIMIT .. " results; refine the pattern or path)\n"
+  end
+  return result
+end
+
 local function _read_window(path, offset, limit)
   local f, err = io.open(path, "r")
   if not f then return nil, err end
@@ -779,10 +788,7 @@ function Tools.execute_glob(cwd, params)
     .. " ! -path '*/.git/*' 2>/dev/null | head -" .. tostring(SEARCH_LIMIT)
   local output = _run(cmd)
   local result = (output and #output > 0) and output or "(no matches)"
-  local n = select(2, result:gsub("\n", ""))
-  if result ~= "(no matches)" and n >= SEARCH_LIMIT then
-    result = result .. "(truncated at " .. SEARCH_LIMIT .. " results; refine the pattern or path)\n"
-  end
+  result = _notice_if_capped(result)
   return ({ status = "ok", output = result }), _token_estimate(result)
 end
 
@@ -791,15 +797,16 @@ function Tools.execute_grep(cwd, params)
   local search_path = params.path or cwd
   if not search_path:match("^/") then search_path = cwd .. "/" .. search_path end
   local include = params.include and ('--include=' .. _shell_escape(params.include)) or ""
-  -- busybox grep has no --exclude-dir: filter .git out of the match stream.
+  -- busybox grep has no --exclude-dir: drop .git from the match stream. The
+  -- filter tests the path column (field 1 of path:line:content) so a match
+  -- whose CONTENT mentions /.git/ is still reported.
+  local drop_git = [[$1 !~ /\/\.git\//]]
   local cmd = 'grep -rn ' .. include .. ' ' .. _shell_escape(pattern) .. ' '
-    .. _shell_escape(search_path) .. " 2>/dev/null | grep -v '/\\.git/' | head -" .. tostring(SEARCH_LIMIT)
+    .. _shell_escape(search_path) .. " 2>/dev/null | awk -F: " .. _shell_escape(drop_git)
+    .. " | head -" .. tostring(SEARCH_LIMIT)
   local output = _run(cmd)
   local result = (output and #output > 0) and output or "(no matches)"
-  local n = select(2, result:gsub("\n", ""))
-  if result ~= "(no matches)" and n >= SEARCH_LIMIT then
-    result = result .. "(truncated at " .. SEARCH_LIMIT .. " results; refine the pattern or path)\n"
-  end
+  result = _notice_if_capped(result)
   return ({ status = "ok", output = result }), _token_estimate(result)
 end
 
