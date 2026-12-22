@@ -141,7 +141,7 @@ end
 function Agent._tool_names(config)
   config = config or {}
   if config.plan then
-    return { "read", "grep", "glob", "web_search", "web_fetch", "compact", "session_search" }
+    return { "read", "grep", "glob", "web_search", "web_fetch", "compact", "session_search", "skill" }
   end
   local names = { "read", "write", "edit", "bash", "glob", "grep",
     "web_search", "web_fetch", "compact", "skill", "subagent", "ask", "set_title",
@@ -506,11 +506,11 @@ local CONTEXT_ERROR_PATTERNS = {
   "prompt[%s_]+is[%s_]+too[%s_]+long", "prompt[%s_]+too[%s_]+long",
   "input[%s_]+is[%s_]+too[%s_]+long", "input[%s_]+too[%s_]+long",
   "request[%s_]+is[%s_]+too[%s_]+long",
-  "exceeds?[%s_]+the[%s_]+maximum[%s_]+number[%s_]+of[%s_]+tokens",
-  "exceeds?[%s_]+the[%s_]+maximum[%s_]+tokens",
-  "exceeds?[%s_]+the[%s_]+max[%s_]+tokens",
-  "exceeds?[%s_]+the[%s_]+allowed[%s_]+tokens",
-  "exceeds?[%s_]+the[%s_]+supported[%s_]+tokens",
+  "exceed%a*[%s_]+the[%s_]+maximum[%s_]+number[%s_]+of[%s_]+tokens",
+  "exceed%a*[%s_]+the[%s_]+maximum[%s_]+tokens",
+  "exceed%a*[%s_]+the[%s_]+max[%s_]+tokens",
+  "exceed%a*[%s_]+the[%s_]+allowed[%s_]+tokens",
+  "exceed%a*[%s_]+the[%s_]+supported[%s_]+tokens",
   "reduce[%s_]+the[%s_]+length[%s_]+of[%s_]+the[%s_]+messages",
 }
 
@@ -671,6 +671,10 @@ function Agent:run(session, input)
   local last_step = 0
   local detector = LoopDetect.new()
   local todo_steps = 0
+  -- Context size at which auto-compaction last refused. A refusal (the summary
+  -- call failed, or would not shrink the history) is not worth re-asking on
+  -- every step: skip until the context has grown by 10%.
+  local compact_refused_at = nil
   for step = 1, self.config.max_steps do
     last_step = step
     io.write(c.step("[step " .. step .. "] thinking..."))
@@ -835,8 +839,10 @@ function Agent:run(session, input)
           new_messages[#new_messages + 1] = messages[#messages]
           messages = new_messages
           -- The retained reminder was just dropped from history; re-emit it on
-          -- the next run so the model does not lose the session facts.
+          -- the next run so the model does not lose the session facts. The
+          -- measured prompt size describes the pre-compaction history too.
           session.runtime_context = nil
+          last_prompt_tokens = nil
           io.write(c.step("[Compacted: context freed for next task]") .. "\n")
         end
 
@@ -892,7 +898,9 @@ function Agent:run(session, input)
         io.write(c.step(string.format(
           "[pruned %d old tool results: context now ~%d tokens]", pruned, est)) .. "\n")
       end
-      if est > context_limit * threshold and self.config.auto_compact ~= false then
+      local backed_off = compact_refused_at and est < compact_refused_at * 1.1
+      if est > context_limit * threshold and not backed_off
+        and self.config.auto_compact ~= false then
         local before = Agent._messages_tokens(messages)
         local new, cerr = self:compact_history(llm, messages, {
           session = session,
@@ -902,10 +910,12 @@ function Agent:run(session, input)
           messages = new
           last_prompt_tokens = nil
           session.runtime_context = nil
+          compact_refused_at = nil
           local after = Agent._messages_tokens(messages)
           io.write(c.step(string.format(
             "[auto-compact: context reduced from ~%d to ~%d tokens]", before, after)) .. "\n")
         else
+          compact_refused_at = est
           io.write(c.step(string.format("[auto-compact skipped: %s]", tostring(cer))) .. "\n")
         end
         est = Agent._messages_tokens(messages)

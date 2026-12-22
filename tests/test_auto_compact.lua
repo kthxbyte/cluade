@@ -284,5 +284,36 @@ do
     "the refusal says the summary was truncated (" .. tostring(err) .. ")")
 end
 
+-- 10. A refused auto-compaction backs off instead of re-asking every step.
+do
+  local summary_calls, step = 0, 0
+  package.loaded["provider"] = {
+    new = function(self, _) return setmetatable({}, { __index = self }) end,
+    chat = function(_, messages, tools, opts)
+      if tools == nil then
+        summary_calls = summary_calls + 1
+        return nil, "boom"
+      end
+      step = step + 1
+      if step <= 2 then
+        return { content = "", finish_reason = "tool_calls", usage = { total_tokens = 1 },
+          tool_calls = { { id = "c" .. step, type = "function",
+            ["function"] = { name = "bash", arguments = json.encode({ command = "echo hi" }) } } } }
+      end
+      return { content = "done", finish_reason = "stop", usage = { total_tokens = 1 } }
+    end,
+  }
+  local config = { model = "test", base_url = "x", max_steps = 3, context_limit = 500,
+    compact_threshold = 0.5, sessions_dir = base .. "/s" }
+  local agent = Agent:init(config, base)
+  local session = { id = "t", cwd = base, messages = {} }
+  local rw, rf = io.write, io.flush
+  io.write = function() end; io.flush = function() end
+  agent:run(session, "go " .. string.rep("x", 6000))
+  io.write, io.flush = rw, rf
+  ok(summary_calls == 1, "a refused compaction is not retried every step (got "
+    .. summary_calls .. ")")
+end
+
 os.execute("rm -rf '" .. base .. "'")
 if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end
