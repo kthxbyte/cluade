@@ -25,6 +25,18 @@ local function stub_llm(reply, err)
   end }
 end
 
+-- Count plain-text occurrences (no Lua pattern escaping: the needle may hold '-').
+local function count_of(hay, needle)
+  local n, pos = 0, 1
+  while true do
+    local s, e = hay:find(needle, pos, true)
+    if not s then break end
+    n = n + 1
+    pos = e + 1
+  end
+  return n
+end
+
 -- 1. _retain_start: retain 0 keeps only the last message; a bigger budget keeps
 --    more; a cut that lands on a tool result moves back to its assistant call.
 do
@@ -202,6 +214,74 @@ do
   ok(new == nil, "a summary longer than the history is refused")
   ok(tostring(err):find("would not shrink", 1, true) ~= nil,
     "the refusal reports that it would not shrink")
+end
+
+-- 8. Two compactions in a row replace the checkpoint instead of stacking it, and
+--    the earlier summary is handed to the second summarizer call.
+do
+  local agent = Agent:init({ model = "test", base_url = "x", max_steps = 3,
+    context_limit = 200000, sessions_dir = base .. "/s" }, base)
+  local pad = string.rep("x", 2000)
+  local messages = {
+    { role = "system", content = "BASE PROMPT" },
+    { role = "user", content = "old one " .. pad },
+    { role = "assistant", content = "old answer one " .. pad },
+    { role = "user", content = "old two " .. pad },
+    { role = "assistant", content = "old answer two " .. pad },
+    { role = "user", content = "recent question " .. pad },
+    { role = "assistant", content = "recent answer" },
+  }
+  local first = "FIRST-EPOCH-CHECKPOINT"
+  local second = "SECOND-EPOCH-CHECKPOINT"
+  local llm1 = stub_llm(first)
+  local new1, err1 = agent:compact_history(llm1, messages, { retain_tokens = 0 })
+  ok(new1 ~= nil, "the first compaction succeeds (" .. tostring(err1) .. ")")
+  ok(llm1.calls[1].opts.thinking == false, "the summary request asks for no thinking")
+
+  -- A second compaction over the checkpointed history plus newer turns.
+  local more = { new1[1] }
+  for i = 2, #new1 do more[#more + 1] = new1[i] end
+  more[#more + 1] = { role = "user", content = "newer question " .. pad }
+  more[#more + 1] = { role = "assistant", content = "newer answer " .. pad }
+  more[#more + 1] = { role = "assistant", content = "latest answer" }
+  local llm2 = stub_llm(second)
+  local new2, err2 = agent:compact_history(llm2, more, { retain_tokens = 0 })
+  ok(new2 ~= nil, "the second compaction succeeds (" .. tostring(err2) .. ")")
+  local sys2 = new2 and new2[1].content or ""
+  ok(sys2:find(second, 1, true) ~= nil, "the new system carries the second summary")
+  ok(sys2:find(first, 1, true) == nil, "the stale checkpoint is not stacked in the system")
+  ok(sys2:find("BASE PROMPT", 1, true) ~= nil, "the base prompt still survives")
+  ok(llm2.calls[1].req[2].content:find(first, 1, true) ~= nil,
+    "the second summarizer request carries the earlier summary")
+  local joined = sys2 .. "\n" .. llm2.calls[1].req[2].content
+  local total = count_of(joined, first)
+  ok(total == 1, "the first summary appears exactly once overall (got " .. total .. ")")
+end
+
+-- 9. A summary cut off at the output cap is refused rather than checkpointed.
+do
+  local agent = Agent:init({ model = "test", base_url = "x", max_steps = 3,
+    context_limit = 200000, sessions_dir = base .. "/s" }, base)
+  local pad = string.rep("x", 2000)
+  local messages = {
+    { role = "system", content = "BASE" },
+    { role = "user", content = "u1 " .. pad },
+    { role = "assistant", content = "a1 " .. pad },
+    { role = "user", content = "u2 " .. pad },
+    { role = "assistant", content = "a2 " .. pad },
+    { role = "assistant", content = "tail" },
+  }
+  local llm = {
+    calls = {},
+    chat = function(self, req, tools, opts)
+      self.calls[#self.calls + 1] = { req = req, tools = tools, opts = opts }
+      return { content = "cut ...", finish_reason = "length" }
+    end,
+  }
+  local new, err = agent:compact_history(llm, messages, { retain_tokens = 0 })
+  ok(new == nil, "a truncated summary does not produce a checkpoint")
+  ok(tostring(err):find("truncated", 1, true) ~= nil,
+    "the refusal says the summary was truncated (" .. tostring(err) .. ")")
 end
 
 os.execute("rm -rf '" .. base .. "'")

@@ -534,23 +534,49 @@ function Agent:compact_history(llm, messages, opts)
   for i = 2, start - 1 do span[#span + 1] = messages[i] end
   if #span == 0 then return nil, "no compactable history yet" end
 
-  local budget = math.floor(limit * 0.5 * 3.5)
+  -- A previous checkpoint lives in the persistent base (before the augmentation
+  -- marker). Collapse it down to the original base prompt so repeated
+  -- compactions replace the old checkpoint instead of stacking them, and hand
+  -- the old summary to the summarizer so still-true facts can be merged.
+  local sys = messages[1].content
+  local mark = sys:find(AUGMENT_MARK, 1, true)
+  local base = mark and sys:sub(1, mark - 1) or sys
+  local earlier = base:match("<compacted%-summary>%s*(.-)%s*</compacted%-summary>")
+  if earlier then
+    local p = base:find(Agent.COMPACT_PREAMBLE, 1, true)
+    if p then
+      base = (base:sub(1, p - 1):gsub("%s+$", ""))
+    else
+      base = (base:gsub("<compacted%-summary>.-</compacted%-summary>", ""):gsub("%s+$", ""))
+    end
+  end
+
+  local budget = math.floor(limit * 0.5 * 3.5) - #(earlier or "")
+  if budget < 1000 then budget = 1000 end
+  local user_content = "Conversation span to condense (one JSON message per line):\n\n"
+    .. Agent._span_for_summary(span, budget) .. "\n\nProduce the checkpoint summary now."
+  if earlier then
+    user_content = "Earlier checkpoint summary (merge facts that are still true into the new summary instead of copying them forward):\n<compacted-summary>\n"
+      .. earlier .. "\n</compacted-summary>\n\n" .. user_content
+  end
   local req = {
     { role = "system", content = Agent.COMPACT_SYSTEM_PROMPT },
-    { role = "user", content = "Conversation span to condense (one JSON message per line):\n\n"
-      .. Agent._span_for_summary(span, budget) .. "\n\nProduce the checkpoint summary now." },
+    { role = "user", content = user_content },
   }
   local resp, err = llm:chat(req, nil, {
     max_tokens = config.compact_max_tokens or 2048,
     timeout = config.request_timeout or 600,
+    -- The summary is a plain handoff note: thinking tokens would only eat into
+    -- the budget and can push the summary itself past max_tokens.
+    thinking = false,
   })
   if not resp then return nil, "summary request failed: " .. tostring(err) end
+  if resp.finish_reason == "length" or resp.finish_reason == "max_tokens" then
+    return nil, "the summary was truncated"
+  end
   local summary = (resp.content or ""):gsub("^%s+", ""):gsub("%s+$", "")
   if #summary == 0 then return nil, "summary was empty" end
 
-  local sys = messages[1].content
-  local mark = sys:find(AUGMENT_MARK, 1, true)
-  local base = mark and sys:sub(1, mark - 1) or sys
   local new_system = base .. "\n\n" .. Agent.COMPACT_PREAMBLE
     .. "\n<compacted-summary>\n" .. summary .. "\n</compacted-summary>"
   local aug = self:_augmentations(opts.want_title, opts.session)

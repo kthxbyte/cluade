@@ -61,7 +61,9 @@ function HttpProvider:chat(messages, tools, options)
     body.tools = tools
     body.tool_choice = "auto"
   end
-  if self._config.thinking ~= false then
+  -- Per-call `thinking = false` wins over the config default: a caller that does
+  -- not want reasoning (the compaction summarizer) must not pay for it.
+  if self._config.thinking ~= false and options.thinking ~= false then
     body.thinking = { type = "enabled" }
     body.reasoning_effort = self._config.reasoning_effort or "max"
     HttpProvider._ensure_reasoning(messages)
