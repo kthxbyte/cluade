@@ -61,7 +61,7 @@ Options:
   --show-tools-json        Debug: print raw response body + decoded tool_calls + compact view
   --subagent               Unattended child mode: only the final answer to stdout,
                            no session traces, catastrophic commands hard-denied
-  --plan                   With --subagent: read-only toolset (no write/edit/bash)
+  --plan                   Read-only toolset (no write/edit/bash), main agent or subagent
   --quiet                  Only the final answer to stdout; progress to stderr
   --no-session             Do not persist a session
   -h, --help               Show this help
@@ -137,7 +137,7 @@ if args.show_tools_json then config.show_tools_json = true end
 
 -- --subagent is the preset for an unattended child agent: quiet output (final
 -- answer to stdout, progress to stderr), no session traces, dangercheck-as-deny.
--- --quiet / --no-session are also usable on their own; --plan makes a subagent
+-- --quiet / --no-session are also usable on their own; --plan makes the agent
 -- read-only.
 if args.subagent then config.subagent = true; config.quiet = true; config.ephemeral = true end
 if args.plan then config.plan = true end
@@ -273,7 +273,8 @@ else
 
   local ok, err = pcall(function()
     while true do
-      local line = lineedit.readline(c.cyan("> "))
+      local prefix = config.plan and "(plan) " or ""
+      local line = lineedit.readline(c.cyan(prefix .. "> "))
       if not line then
         print()
         return

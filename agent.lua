@@ -134,12 +134,13 @@ function Agent._format_tools_debug(response)
 end
 
 -- The toolset for a run. A subagent never receives the `subagent` tool, so
--- recursion is capped at depth 1 by construction (no counter needed). A plan
--- subagent is read-only by toolset; a build subagent keeps the full set (minus
--- subagent) so it can create/edit/delete files unattended.
+-- recursion is capped at depth 1 by construction (no counter needed). Plan mode
+-- (--plan, the REPL /plan command, or a plan subagent) is read-only by toolset:
+-- no write, edit or bash. A build subagent keeps the full set (minus subagent)
+-- so it can create/edit/delete files unattended.
 function Agent._tool_names(config)
   config = config or {}
-  if config.subagent and config.plan then
+  if config.plan then
     return { "read", "grep", "glob", "web_search", "web_fetch" }
   end
   local names = { "read", "write", "edit", "bash", "glob", "grep",

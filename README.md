@@ -157,7 +157,10 @@ The REPL uses `lineedit.lua` for raw-terminal input:
 - **Bracketed paste**: multi-line blocks pasted in one go (newlines converted to `\n`).
 - **Ctrl+C**: prints `^C` and re-prompts; terminal restored on errors.
 - **Ctrl+D**: on empty line exits the REPL.
-- **Slash commands**: `/help`, `/exit`, `/sessions`, `/resume <id>`, `/new`, `/name <title>`, `/model <name>`, `/todos`. They live in `commands.lua` behind `Commands.handle(line, ctx)`, which takes the live state (`config`, `sessions_dir`, `session`, `out`) and returns `"continue"`, `"exit"`, or `nil` when the line is not a command — so `cluade.lua` keeps only the wiring and the commands are testable without a terminal. `/todos` prints the session task list (`[status] content` per line) or `No todo list.` when there is none.
+- **Slash commands**: `/help`, `/exit`, `/sessions`, `/resume <id>`, `/new`, `/name <title>`, `/model <name>`, `/todos`, `/plan`, `/goal`, `/compact`. They live in `commands.lua` behind `Commands.handle(line, ctx)`, which takes the live state (`config`, `sessions_dir`, `session`, `agent`, `out`) and returns `"continue"`, `"exit"`, or `nil` when the line is not a command — so `cluade.lua` keeps only the wiring and the commands are testable without a terminal. `/todos` prints the session task list (`[status] content` per line) or `No todo list.` when there is none.
+- **`/plan`** toggles plan mode on `config.plan` (`/plan on` / `/plan off` force it): the main agent's toolset becomes read-only (the same `read`/`grep`/`glob`/`web_*` set as a plan subagent, §4.8) while the REPL prompt shows `(plan) `.
+- **`/goal [text|clear]`** sets, shows (`Goal: …` / `No goal set.`) or clears `session.goal`, which the augmentations show back to the model (§4.4). Like `/name`, it saves right away when the session has messages (nothing is written in an ephemeral run); `/new` drops the goal and `/resume` restores the stored one.
+- **`/compact`** asks the running agent to call the `compact` tool right now, reusing the model-driven summarizer instead of duplicating it in the REPL, then saves the session (nothing is written in an ephemeral run).
 
 ### 3.5 Status Bar
 
@@ -401,6 +404,12 @@ explicit, operator-controlled knob — fitting for a constrained device.
 **Modes** (after opencode's plan/build):
 - `build` (default) — full toolset; can create/edit/delete files unattended.
 - `plan` — read-only toolset (`read`/`grep`/`glob`/`web_*`); for research/review.
+
+**Plan mode is not subagent-only.** `Agent._tool_names(config)` gates the
+read-only set on `config.plan` alone, so `--plan` on the command line (or the
+REPL's `/plan`, §3.4 — which also prefixes the prompt with `(plan) `) makes the
+**main agent** read-only too: no `write`, `edit` or `bash` in its toolset. A
+plan subagent is the same gate with `--subagent` added on top.
 
 **`--subagent` is an unattended preset** = `--quiet` (final answer → stdout,
 progress → stderr) + `--no-session` (no traces) + the unattended permission rule

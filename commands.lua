@@ -13,7 +13,7 @@ function Commands.handle(line, ctx)
   local config, sessions_dir, session = ctx.config, ctx.sessions_dir, ctx.session
 
   if line == "/help" then
-    out(c.dim("Commands: /help /exit /sessions /resume <id> /new /name <title> /model <name> /todos"))
+    out(c.dim("Commands: /help /exit /sessions /resume <id> /new /name <title> /model <name> /todos /plan /goal /compact"))
     return "continue"
   elseif line == "/exit" then
     out(c.cyan("Exiting..."))
@@ -40,6 +40,7 @@ function Commands.handle(line, ctx)
       session.title = loaded.title
       session.model = loaded.model
       session.todos = loaded.todos
+      session.goal = loaded.goal
       Store.resolve_model(session, config, nil)
       out(c.cyan("Resumed session " .. id))
     end
@@ -52,6 +53,7 @@ function Commands.handle(line, ctx)
     session.cwd = new_s.cwd
     session.title = nil
     session.todos = nil
+    session.goal = nil
     session.model = config.model
     out(c.cyan("New session: " .. new_s.id))
     return "continue"
@@ -77,6 +79,47 @@ function Commands.handle(line, ctx)
     else
       for _, t in ipairs(session.todos) do
         out("[" .. t.status .. "] " .. t.content)
+      end
+    end
+    return "continue"
+  elseif line == "/plan" or line == "/plan on" or line == "/plan off" then
+    local on
+    if line == "/plan on" then on = true
+    elseif line == "/plan off" then on = false
+    else on = not config.plan end
+    config.plan = on
+    if on then
+      out("Plan mode on: read-only toolset (write, edit and bash are unavailable).")
+    else
+      out("Plan mode off: full toolset restored.")
+    end
+    return "continue"
+  elseif line == "/goal" or line:match("^/goal%s+") then
+    local arg = (line:match("^/goal%s+(.*)$") or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if arg == "" then
+      out(session.goal and ("Goal: " .. session.goal) or "No goal set.")
+    elseif arg == "clear" then
+      session.goal = nil
+      if #(session.messages or {}) > 0 and not config.ephemeral then
+        Store.save_session(sessions_dir, session.id, session)
+      end
+      out("Goal cleared.")
+    else
+      session.goal = arg
+      if #(session.messages or {}) > 0 and not config.ephemeral then
+        Store.save_session(sessions_dir, session.id, session)
+      end
+      out("Goal set: " .. arg)
+    end
+    return "continue"
+  elseif line == "/compact" then
+    if not ctx.agent then
+      out("Compaction requires an agent run.")
+    else
+      ctx.agent:run(session,
+        "Compact this conversation now: call the compact tool with a concise summary of what was done, decisions made, files changed, and what remains.")
+      if not config.ephemeral then
+        Store.save_session(sessions_dir, session.id, session)
       end
     end
     return "continue"
