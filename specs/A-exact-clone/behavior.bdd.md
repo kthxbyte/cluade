@@ -879,7 +879,7 @@ Feature: File globbing
   Given /tmp/proj/ contains src/main.lua and src/sub/util.lua
   When the agent calls glob with pattern="/tmp/proj/**/*.lua"
   Then both main.lua and util.lua are listed
-  And the search uses find -name with head -100 cap
+  And the search uses find -name with a 200-result cap (head -200)
 ```
 
 #### Scenario: Relative pattern resolves against path
@@ -897,11 +897,12 @@ Feature: File globbing
   And status is "ok"
 ```
 
-#### Scenario: Results capped at 100
+#### Scenario: Results capped at 200
 ```
   Given a directory contains 200 matching files
   When the agent calls glob
-  Then at most 100 results are returned
+  Then at most 200 results are returned
+  And a full cap appends "(truncated at 200 results; refine the pattern or path)"
 ```
 
 ### Feature: grep tool
@@ -934,11 +935,12 @@ Feature: Pattern search in files
   Then output is "(no matches)"
 ```
 
-#### Scenario: Results capped at 100 lines
+#### Scenario: Results capped at 200 lines
 ```
   Given grep would produce 200 matching lines
   When the agent calls grep
-  Then at most 100 lines are returned (head -100)
+  Then at most 200 lines are returned (head -200)
+  And a full cap appends "(truncated at 200 results; refine the pattern or path)"
 ```
 
 ### Feature: web_search tool
