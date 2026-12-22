@@ -771,6 +771,7 @@ function Tools._job_start(cwd, params)
   local id = "job-" .. _job_seq
   local log = dir .. "/" .. id .. ".log"
   local exitf = dir .. "/" .. id .. ".exit"
+  os.remove(exitf)  -- a reused id must not inherit a finished job's exit code
   -- The command runs in a subshell: an `exit N` in it must end only the
   -- subshell, or the wrapper would die before recording the exit code. A
   -- failing cd records 1 in the .exit file, so the job reports exited 1

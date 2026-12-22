@@ -113,5 +113,20 @@ do
   ok(list.status == "ok" and list.output == "(no background jobs)", "no jobs is reported")
 end
 
+-- 8. A reused job id does not inherit the previous run's exit file.
+do
+  T._reset_jobs()   -- next job is job-1 again
+  os.execute("mkdir -p '" .. base .. "/.cluade/jobs'")
+  local stale = io.open(base .. "/.cluade/jobs/job-1.exit", "w")
+  stale:write("9\n"); stale:close()
+  local r = T.execute(base, "bash", { command = "echo fresh", run_in_background = true })
+  local id = r.output:match("(job%-%d+)")
+  ok(id == "job-1", "the reused id is job-1 (got " .. tostring(id) .. ")")
+  local out = T.execute(base, "job_output", { job_id = id, wait = 5 })
+  ok(out.output:find("fresh", 1, true) ~= nil, "the new job's output is returned")
+  ok(out.output:find("exited 9", 1, true) == nil, "the stale exit code is not inherited (" .. tostring(out.output) .. ")")
+  ok(out.output:find("[status: exited 0]", 1, true) ~= nil, "the new job reports its own exit status")
+end
+
 os.execute("rm -rf '" .. base .. "'")
 if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end
