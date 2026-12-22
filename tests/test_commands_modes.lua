@@ -53,6 +53,7 @@ do
   ok(not has(names, "write") and not has(names, "edit") and not has(names, "bash"),
     "plan mode drops write/edit/bash")
   ok(has(names, "compact"), "plan keeps compact: it is context management, not a write")
+  ok(has(names, "skill"), "plan keeps skill: loading instructions is not a write")
   local normal = Agent._tool_names({})
   ok(has(normal, "write") and has(normal, "bash"), "without plan the full toolset is intact")
 end
