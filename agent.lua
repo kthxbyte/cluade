@@ -141,7 +141,7 @@ end
 function Agent._tool_names(config)
   config = config or {}
   if config.plan then
-    return { "read", "grep", "glob", "web_search", "web_fetch" }
+    return { "read", "grep", "glob", "web_search", "web_fetch", "compact" }
   end
   local names = { "read", "write", "edit", "bash", "glob", "grep",
     "web_search", "web_fetch", "compact", "skill", "subagent", "ask", "set_title",
@@ -287,11 +287,14 @@ function Agent:_augmentations(want_title, session)
     parts[#parts + 1] = "Current goal (keep working toward it until the user changes or clears it):\n"
       .. session.goal
   end
-  if session and type(session.todos) == "table" and #session.todos > 0 then
+  -- Plan mode removes set_title and todo_write from the toolset, so nudging the
+  -- model toward them would point at tools it does not have.
+  local plan = self.config and self.config.plan
+  if not plan and session and type(session.todos) == "table" and #session.todos > 0 then
     parts[#parts + 1] = "Current todo list (update it with todo_write, passing the complete replacement array):\n"
       .. _todo_lines(session.todos)
   end
-  if want_title then
+  if want_title and not plan then
     parts[#parts + 1] = "Name this session: once its purpose is clear (after a message or two), call set_title once with a concise 3-6 word title. Decide it yourself; don't ask."
   end
   return table.concat(parts, "\n\n")
@@ -879,7 +882,7 @@ function Agent:run(session, input)
     -- A todo list with open items that the model has not touched for a while
     -- drifts out of date: remind it to reconcile the list, in band, so the
     -- reminder never leaves the history and stays replayable.
-    if type(session.todos) == "table" and #session.todos > 0 then
+    if not self.config.plan and type(session.todos) == "table" and #session.todos > 0 then
       local open = false
       for _, t in ipairs(session.todos) do
         if t.status ~= "completed" then open = true end

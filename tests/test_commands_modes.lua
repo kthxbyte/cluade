@@ -52,8 +52,25 @@ do
   ok(has(names, "read") and has(names, "grep") and has(names, "glob"), "plan keeps the read tools")
   ok(not has(names, "write") and not has(names, "edit") and not has(names, "bash"),
     "plan mode drops write/edit/bash")
+  ok(has(names, "compact"), "plan keeps compact: it is context management, not a write")
   local normal = Agent._tool_names({})
   ok(has(normal, "write") and has(normal, "bash"), "without plan the full toolset is intact")
+end
+
+-- Plan mode's augmentations drop the nudges that point at tools it removed:
+-- the set_title ask and the todo-list block (both tools are gone from the set).
+do
+  local todos = { todos = { { content = "x", status = "pending" } } }
+  local plan_agent = Agent:init(
+    { model = "m1", base_url = "x", max_steps = 3, sessions_dir = sessions_dir, plan = true }, base)
+  local paug = plan_agent:_augmentations(true, todos)
+  ok(paug:find("set_title", 1, true) == nil, "plan mode omits the title nudge")
+  ok(paug:find("Current todo list", 1, true) == nil, "plan mode omits the todo list block")
+  local normal_agent = Agent:init(
+    { model = "m1", base_url = "x", max_steps = 3, sessions_dir = sessions_dir, plan = false }, base)
+  local naug = normal_agent:_augmentations(true, todos)
+  ok(naug:find("set_title", 1, true) ~= nil, "without plan the title nudge is present")
+  ok(naug:find("Current todo list", 1, true) ~= nil, "without plan the todo list block is present")
 end
 
 -- /goal stores, shows and clears session.goal; it persists with the session.
