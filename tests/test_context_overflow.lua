@@ -18,8 +18,15 @@ do
   ok(Agent._is_context_error("HTTP 400: context_length_exceeded"), "code-style context_length_exceeded")
   ok(Agent._is_context_error("The prompt is too long for this model"), "prompt too long")
   ok(Agent._is_context_error("input exceeds the context window"), "context window wording")
+  ok(Agent._is_context_error("Please reduce the length of the messages or completion."),
+    "reduce the length of the messages")
+  ok(Agent._is_context_error("input token count (250000) exceeds the maximum number of tokens allowed (200000)"),
+    "exceeds the maximum number of tokens")
   ok(not Agent._is_context_error("HTTP 401: invalid api key"), "an auth error is not a context error")
   ok(not Agent._is_context_error("curl exit 7: couldn't connect"), "a transport error is not a context error")
+  ok(not Agent._is_context_error("request took too long"), "timeout prose is not a context error")
+  ok(not Agent._is_context_error("too many tokens per minute, slow down"),
+    "rate-limit prose is not a context error")
   ok(not Agent._is_context_error(nil), "nil is not a context error")
 end
 

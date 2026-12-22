@@ -482,12 +482,41 @@ function Agent._span_for_summary(span, budget_chars)
   return table.concat(picked, "\n")
 end
 
+-- Lua patterns have no "|" alternation and cannot repeat a capture, so "(a|b)"
+-- and "(...)?" in an entry would silently never match. Rewrite both into plain
+-- Lua patterns once at load time by expanding the group into one entry per
+-- alternative (plus the group-less variant when it is optional).
+local function _expand_alts(p, acc)
+  acc = acc or {}
+  local pos = 1
+  while true do
+    local s, e, group = p:find("%(([^()]*)%)", pos)
+    if not s then acc[#acc + 1] = p; return acc end
+    local optional = p:sub(e + 1, e + 1) == "?"
+    if optional or group:find("|", 1, true) then
+      local head, tail = p:sub(1, s - 1), p:sub(e + (optional and 2 or 1))
+      if optional then _expand_alts(head .. tail, acc) end
+      for alt in group:gmatch("[^|]+") do _expand_alts(head .. alt .. tail, acc) end
+      return acc
+    end
+    pos = e + 1
+  end
+end
+
 -- Providers report an over-window request in prose, not a stable code. These
--- patterns cover the common wordings (OpenAI, DeepSeek, Anthropic, gateways).
-local CONTEXT_ERROR_PATTERNS = {
-  "context[%s_%-]*length", "context[%s_%-]*window", "context_length_exceeded",
-  "maximum context", "max context", "too many tokens", "too long",
-}
+-- patterns cover the common wordings (OpenAI, DeepSeek, Anthropic, gateways)
+-- and require context/prompt wording: a bare "too long" or "too many tokens"
+-- is timeout or rate-limit prose, which compaction cannot fix.
+local CONTEXT_ERROR_PATTERNS = {}
+for _, p in ipairs({
+  "context[%s_%-]*length", "context[%s_%-]*window", "maximum context", "max context",
+  "prompt[%s_]+is[%s_]+too[%s_]+long", "prompt[%s_]+too[%s_]+long",
+  "input[%s_]+is[%s_]+too[%s_]+long", "input[%s_]+too[%s_]+long",
+  "request[%s_]+is[%s_]+too[%s_]+long",
+  "exceeds?[%s_]+the[%s_]+(maximum|max|allowed|supported)[%s_]+(number[%s_]+of[%s_]+)?tokens",
+  "reduce[%s_]+the[%s_]+length[%s_]+of[%s_]+the[%s_]+messages",
+  "too[%s_]+many[%s_]+tokens[%s_]+(in|for)[%s_]+(the[%s_]+)?(prompt|input|messages|context)",
+}) do _expand_alts(p, CONTEXT_ERROR_PATTERNS) end
 
 function Agent._is_context_error(err)
   if type(err) ~= "string" then return false end
@@ -635,7 +664,7 @@ function Agent:run(session, input)
       if not response and Agent._is_context_error(err) and overflow_left > 0 then
         overflow_left = overflow_left - 1
         -- Maximum reduction: keep only the last message, summarize the rest.
-        local new = self:compact_history(llm, messages, {
+        local new, cerr = self:compact_history(llm, messages, {
           retain_tokens = 0,
           session = session,
           want_title = (not self.config.ephemeral) and (not session.title or session.title == ""),
@@ -646,6 +675,9 @@ function Agent:run(session, input)
           session.runtime_context = nil
           io.write(c.yellow("\n[context overflow: compacted the history, retrying]") .. "\n")
           retry = true
+        else
+          io.write(c.yellow("\n[context overflow: could not compact the history: "
+            .. tostring(cerr) .. "]") .. "\n")
         end
       end
       if not retry then break end
