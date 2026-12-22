@@ -473,17 +473,27 @@ function Agent:run(session, input)
         io.write(c.step(Agent._format_tools_debug(response)) .. "\n")
       end
       for _, tc in ipairs(response.tool_calls) do
-        local fn = tc["function"]
+        -- A provider can emit a tool_call that is not a table, carries no
+        -- `function` object, or whose arguments decode to something other than
+        -- a table. None of that may crash the run: the call is answered with an
+        -- error result so the history stays replayable.
+        local fn = (type(tc) == "table" and type(tc["function"]) == "table") and tc["function"] or {}
+        local tc_id = (type(tc) == "table") and tc.id or nil
         local name = fn.name
+        local malformed = nil
+        if type(name) ~= "string" or name == "" then
+          malformed = "malformed tool call: missing function name"
+          name = ""
+        end
         local base_perm = self.tools.get_permission(name)
         local params = {}
         local args_str = fn.arguments
-        if args_str and type(args_str) == "string" then
+        if type(args_str) == "string" then
           local ok, parsed = pcall(json.decode, args_str)
-          if ok then
-            for k, v in pairs(parsed) do params[k] = v end
-          else
+          if not ok then
             io.write(string.format("\n" .. c.error("[tool param parse error: %s]") .. "\n", tostring(parsed)))
+          elseif type(parsed) == "table" then
+            for k, v in pairs(parsed) do params[k] = v end
           end
         elseif type(args_str) == "table" then
           for k, v in pairs(args_str) do params[k] = v end
@@ -494,7 +504,10 @@ function Agent:run(session, input)
         local perm, flagged = Agent._effective_perm(base_perm, name, params, self.config.subagent)
 
         local result = nil
-        if perm == "deny" then
+        if malformed then
+          io.write(string.format("\n" .. c.error("[rejected: %s]") .. "\n", malformed))
+          result = { status = "error", error = malformed }
+        elseif perm == "deny" then
           io.write(string.format("\n" .. c.error("[denied: %s]") .. "\n", name))
           result = { status = "error", error = "tool '" .. name .. "' is denied" }
         elseif perm == "ask" then
@@ -520,7 +533,7 @@ function Agent:run(session, input)
 
         messages[#messages + 1] = {
           role = "tool",
-          tool_call_id = tc.id,
+          tool_call_id = tc_id,
           content = json.encode(result),
         }
 
