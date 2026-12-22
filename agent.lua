@@ -482,6 +482,22 @@ function Agent._span_for_summary(span, budget_chars)
   return table.concat(picked, "\n")
 end
 
+-- Providers report an over-window request in prose, not a stable code. These
+-- patterns cover the common wordings (OpenAI, DeepSeek, Anthropic, gateways).
+local CONTEXT_ERROR_PATTERNS = {
+  "context[%s_%-]*length", "context[%s_%-]*window", "context_length_exceeded",
+  "maximum context", "max context", "too many tokens", "too long",
+}
+
+function Agent._is_context_error(err)
+  if type(err) ~= "string" then return false end
+  local s = err:lower()
+  for _, p in ipairs(CONTEXT_ERROR_PATTERNS) do
+    if s:find(p) then return true end
+  end
+  return false
+end
+
 -- Summarize messages[2 .. start-1] into a checkpoint spliced into the system
 -- message and keep messages[start..#] verbatim. Returns new_messages, or nil,
 -- reason when there is nothing to compact, the summary call failed, or the
@@ -610,7 +626,30 @@ function Agent:run(session, input)
     io.flush()
 
     local t0 = os.time()
-    local response, err = llm:chat(messages, tool_defs, { timeout = self.config.request_timeout or 600, max_tokens = self.config.max_tokens or 131072 })
+    local response, err
+    local overflow_left = tonumber(self.config.overflow_retries)
+    if overflow_left == nil then overflow_left = 1 end
+    repeat
+      response, err = llm:chat(messages, tool_defs, { timeout = self.config.request_timeout or 600, max_tokens = self.config.max_tokens or 131072 })
+      local retry = false
+      if not response and Agent._is_context_error(err) and overflow_left > 0 then
+        overflow_left = overflow_left - 1
+        -- Maximum reduction: keep only the last message, summarize the rest.
+        local new = self:compact_history(llm, messages, {
+          retain_tokens = 0,
+          session = session,
+          want_title = (not self.config.ephemeral) and (not session.title or session.title == ""),
+        })
+        if new then
+          messages = new
+          last_prompt_tokens = nil
+          session.runtime_context = nil
+          io.write(c.yellow("\n[context overflow: compacted the history, retrying]") .. "\n")
+          retry = true
+        end
+      end
+      if not retry then break end
+    until false
     local elapsed = os.time() - t0
 
     if not response then

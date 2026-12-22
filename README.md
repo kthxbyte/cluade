@@ -560,6 +560,7 @@ No Python, no Node.js, no LuaSocket, no systemd — intentionally minimal.
   "auto_compact": true,
   "compact_retain_ratio": 0.16,
   "compact_max_tokens": 2048,
+  "overflow_retries": 1,
   "permissions": {
     "bash": "allow",
     "write": "allow"
@@ -577,6 +578,10 @@ behavior. `compact_retain_ratio` (default `0.16`) is the share of `context_limit
 kept verbatim after a compaction, and `compact_max_tokens` (default `2048`) caps
 the output of the checkpoint summary request. All three are persisted by
 `Store.save_config`.
+
+`overflow_retries` (default `1`) is the number of times the agent compacts the
+history aggressively and retries the same step after a provider
+context-length error (§13); `0` disables the retry.
 
 For how `thinking` / `reasoning_effort` / `max_tokens` actually reach the API
 (and why there is no `extra_body`), see §5.1. Unrecognized config keys are loaded
@@ -646,6 +651,7 @@ To add a **new skill**:
 | `pcall(json.decode, ...)` | All JSON parsing is pcall-protected |
 | `pcall(executor, ...)` | Tool executors wrapped in `Tools.execute` |
 | Provider error bubbling | Non-200 or curl failure → `[provider error: ...]`, including curl exit code + stderr |
+| Context-overflow retry | `Agent._is_context_error(err)` matches the common context-length wordings (OpenAI/DeepSeek/Anthropic/gateway prose, e.g. `context_length_exceeded`, `maximum context`, `prompt too long`, `context window`). On a match and while `overflow_retries` (default 1, `0` disables) remains, the agent compacts aggressively with `retain_tokens = 0` (summarize everything but the last message), prints `[context overflow: compacted the history, retrying]`, and retries the same step once without consuming a step. If the summary request fails or the retry still fails, the normal `[provider error: ...]` path stands. Non-context errors are never retried. |
 | Session load failures | `pcall` around `Store.load_session` |
 | cbreak terminal cleanup | `pcall` wrap in REPL loop restores `stty icanon echo` on error |
 
