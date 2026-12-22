@@ -124,5 +124,15 @@ do
     "the pruned envelope is bounded (" .. #(seen_second_tool or "") .. ")")
 end
 
+-- 6. The spill directory keeps only the newest 20 logs.
+do
+  for i = 1, 21 do T.cap_output(base, i .. string.rep("z", 9000)) end
+  local p = io.popen("ls -1 " .. base .. "/.cluade/spill/*.log 2>/dev/null | wc -l")
+  local n = tonumber((p and p:read("*l") or "0"):match("%d+")) or 0
+  if p then p:close() end
+  ok(n <= 20, "the spill dir is pruned to at most 20 logs (got " .. n .. ")")
+  ok(n > 0, "pruning keeps the newest spills (got " .. n .. ")")
+end
+
 os.execute("rm -rf '" .. base .. "'")
 if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end

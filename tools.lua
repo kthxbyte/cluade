@@ -732,6 +732,18 @@ Tools.SPILL_THRESHOLD = SPILL_THRESHOLD
 Tools.SPILL_HEAD = SPILL_HEAD
 Tools.SPILL_TAIL = SPILL_TAIL
 
+-- Keep at most `keep` newest `*.log` files in `dir`; with `with_exit` also remove
+-- the sibling `<name>.exit`. Bounds flash usage on small workspaces.
+local function _prune_old_logs(dir, keep, with_exit)
+  local cmd = "ls -t " .. _shell_escape(dir) .. "/*.log 2>/dev/null | tail -n +" .. tostring(keep + 1)
+  if with_exit then
+    cmd = cmd .. ' | while read f; do rm -f "$f" "${f%.log}.exit"; done'
+  else
+    cmd = cmd .. ' | while read f; do rm -f "$f"; done'
+  end
+  os.execute(cmd)
+end
+
 -- Write the full output under <cwd>/.cluade/spill and return its
 -- workspace-relative path (readable by the read tool), or nil when the
 -- workspace is not writable. The directory ignores itself so a spill never
@@ -761,6 +773,7 @@ function Tools.spill(cwd, raw)
   if not f then return nil end
   f:write(raw)
   f:close()
+  _prune_old_logs(dir, 20, false)
   return ".cluade/spill/" .. name
 end
 
@@ -871,6 +884,7 @@ function Tools._job_start(cwd, params)
     id = id, seq = _job_seq, pid = pid, command = command, label = _job_label(command),
     log = log, exit_file = exitf, offset = 0, killed = false,
   }
+  _prune_old_logs(dir, 20, true)
   local text = "started background job " .. id .. " (pid " .. pid .. ")"
   return ({ status = "ok", output = text }), _token_estimate(text)
 end
