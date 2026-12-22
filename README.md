@@ -250,6 +250,17 @@ non-empty) as `Current todo list (update it with todo_write, ...)` followed by
 one `[status] content` line per item — so after a compaction or a resume the
 model still knows the plan.
 
+**Runtime-context reminder.** `Agent._runtime_body(cwd, model)` snapshots the cheap
+current facts — `Working directory: <abs path>`, `Date: YYYY-MM-DD`, `Time: HH:MM`,
+`Model: <model>`, plus `Git: on branch <branch> (clean|uncommitted changes)` when cwd is
+a git work tree — and `Agent._runtime_message` wraps them in a `role="user"`
+`<system-reminder>` (later snapshots say they *replace* earlier ones, so the old reminder
+can stay in history and the prefix is never rewritten). The body is **diffed** against
+`session.runtime_context`, so a reminder is appended only when a fact changes; the
+`Time:` line makes the snapshot minute-granular, and a new reminder appears only when the
+clock text actually differs. `compact` clears `session.runtime_context` so the next run
+re-emits the facts, and `config.runtime_context = false` turns the reminder off.
+
 Each step (the on-screen counter is a plain `[step N]`, not `N/M`):
 1. Call `llm:chat(messages, tool_defs)` — captures `reasoning_content` (thinking mode output).
 2. If tool_calls: for each, check permission, prompt user if `ask`, execute, append result, and feed the call's normalized signature + error status to the loop detector (§4.5). A `todo_write` result (status `todos`) replaces `session.todos` and resets the nudge counter; an error result leaves the list untouched.

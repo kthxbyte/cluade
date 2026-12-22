@@ -381,11 +381,17 @@ function Agent._git(dir, args)
 end
 
 -- Cheap, current session facts for the runtime-context reminder. Deterministic
--- seams (`_abspath`, `_has_git`, `_git`) keep it testable; date is day-granular
--- so an ordinary turn does not churn the prefix.
+-- seams (`_abspath`, `_has_git`, `_git`) keep it testable. The snapshot includes
+-- the clock time, so it is no longer day-granular; the run loop still diffs it
+-- against `session.runtime_context`, so a reminder is only re-emitted when the
+-- clock text (or another fact) changes.
 function Agent._runtime_body(cwd, model)
   local dir = Agent._abspath(cwd)
-  local lines = { "Working directory: " .. dir, "Date: " .. os.date("%Y-%m-%d") }
+  local lines = {
+    "Working directory: " .. dir,
+    "Date: " .. os.date("%Y-%m-%d"),
+    "Time: " .. os.date("%H:%M"),
+  }
   if model and #model > 0 then lines[#lines + 1] = "Model: " .. model end
   if Agent._has_git(dir) then
     local branch = Agent._git(dir, "rev-parse --abbrev-ref HEAD")
