@@ -13,7 +13,7 @@ function Commands.handle(line, ctx)
   local config, sessions_dir, session = ctx.config, ctx.sessions_dir, ctx.session
 
   if line == "/help" then
-    out(c.dim("Commands: /help /exit /sessions /resume <id> /new /name <title> /model <name> /todos /plan /goal /compact"))
+    out(c.dim("Commands: /help /exit /sessions /resume <id> /new /name <title> /model <name> /todos /plan /goal /compact /search <query>"))
     return "continue"
   elseif line == "/exit" then
     out(c.cyan("Exiting..."))
@@ -120,6 +120,17 @@ function Commands.handle(line, ctx)
         "Compact this conversation now: call the compact tool with a concise summary of what was done, decisions made, files changed, and what remains.")
       if not config.ephemeral then
         Store.save_session(sessions_dir, session.id, session)
+      end
+    end
+    return "continue"
+  elseif line:match("^/search%s+(.+)$") then
+    local q = line:match("^/search%s+(.+)$")
+    local hits = Store.search_sessions(sessions_dir, q, 5)
+    if #hits == 0 then
+      out("No sessions match: " .. q)
+    else
+      for _, h in ipairs(hits) do
+        out(string.format("%s  %s  [%s]  %s", h.id, h.title, h.role, h.snippet))
       end
     end
     return "continue"

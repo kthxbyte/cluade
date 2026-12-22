@@ -141,11 +141,11 @@ end
 function Agent._tool_names(config)
   config = config or {}
   if config.plan then
-    return { "read", "grep", "glob", "web_search", "web_fetch", "compact" }
+    return { "read", "grep", "glob", "web_search", "web_fetch", "compact", "session_search" }
   end
   local names = { "read", "write", "edit", "bash", "glob", "grep",
     "web_search", "web_fetch", "compact", "skill", "subagent", "ask", "set_title",
-    "todo_write", "job_output", "job_kill", "job_list" }
+    "todo_write", "job_output", "job_kill", "job_list", "session_search" }
   -- `subagent`/`ask` need a human, so they're dropped in an unattended --subagent
   -- run; the job tools belong to this process's registry, absent in a child;
   -- `set_title`/`todo_write` write to a persisted session, so they're dropped in
@@ -212,6 +212,7 @@ function Agent:init(config, cwd)
   if type(config.permissions) == "table" then
     self.tools.set_permissions(config.permissions)
   end
+  if config.sessions_dir then self.tools.set_sessions_dir(config.sessions_dir) end
   return self
 end
 

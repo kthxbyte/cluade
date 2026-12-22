@@ -247,6 +247,7 @@ function Store.list_sessions(sessions_dir)
             end
             sessions[#sessions + 1] = {
               id = id,
+              path = line,
               created = parsed.created or "",
               messages = #msgs,
               cwd = parsed.cwd or "",
@@ -259,6 +260,51 @@ function Store.list_sessions(sessions_dir)
   end
   f:close()
   return sessions
+end
+
+-- Case-insensitive literal search across saved sessions: the first matching
+-- text message (or the title) per session, newest sessions first. Returns a
+-- list of { id, title, role, snippet } with at most `limit` entries.
+function Store.search_sessions(sessions_dir, query, limit)
+  if type(query) ~= "string" or query == "" then return {} end
+  limit = limit or 5
+  local needle = query:lower()
+  local out = {}
+  for _, s in ipairs(Store.list_sessions(sessions_dir)) do
+    local raw = s.path and _read_file(s.path)
+    -- Cheap prefilter on the JSON bytes; text matches are literal in the file.
+    if raw and raw:lower():find(needle, 1, true) then
+      local ok, parsed = pcall(json.decode, raw)
+      if ok and type(parsed) == "table" then
+        local title = parsed.title or s.title
+        local role, snippet
+        for _, m in ipairs(parsed.messages or {}) do
+          local content = (m.role == "user" or m.role == "assistant") and m.content
+          if type(content) == "string" then
+            local pos = content:lower():find(needle, 1, true)
+            if pos then
+              local from = math.max(1, pos - 60)
+              local to = math.min(#content, pos + #query + 60)
+              snippet = content:sub(from, to):gsub("%s+", " ")
+              role = m.role
+              break
+            end
+          end
+        end
+        if not snippet and type(title) == "string" and title:lower():find(needle, 1, true) then
+          snippet, role = title, "title"
+        end
+        if snippet then
+          out[#out + 1] = {
+            id = s.id, title = title or "(untitled)",
+            role = role or "?", snippet = snippet,
+          }
+          if #out >= limit then break end
+        end
+      end
+    end
+  end
+  return out
 end
 
 function Store.get_last_session_id(home_dir)

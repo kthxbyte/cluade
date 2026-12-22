@@ -157,10 +157,11 @@ The REPL uses `lineedit.lua` for raw-terminal input:
 - **Bracketed paste**: multi-line blocks pasted in one go (newlines converted to `\n`).
 - **Ctrl+C**: prints `^C` and re-prompts; terminal restored on errors.
 - **Ctrl+D**: on empty line exits the REPL.
-- **Slash commands**: `/help`, `/exit`, `/sessions`, `/resume <id>`, `/new`, `/name <title>`, `/model <name>`, `/todos`, `/plan`, `/goal`, `/compact`. They live in `commands.lua` behind `Commands.handle(line, ctx)`, which takes the live state (`config`, `sessions_dir`, `session`, `agent`, `out`) and returns `"continue"`, `"exit"`, or `nil` when the line is not a command — so `cluade.lua` keeps only the wiring and the commands are testable without a terminal. `/todos` prints the session task list (`[status] content` per line) or `No todo list.` when there is none.
-- **`/plan`** toggles plan mode on `config.plan` (`/plan on` / `/plan off` force it): the main agent's toolset becomes read-only (the same `read`/`grep`/`glob`/`web_*` set as a plan subagent, §4.8) while the REPL prompt shows `(plan) `.
+- **Slash commands**: `/help`, `/exit`, `/sessions`, `/resume <id>`, `/new`, `/name <title>`, `/model <name>`, `/todos`, `/plan`, `/goal`, `/compact`, `/search <query>`. They live in `commands.lua` behind `Commands.handle(line, ctx)`, which takes the live state (`config`, `sessions_dir`, `session`, `agent`, `out`) and returns `"continue"`, `"exit"`, or `nil` when the line is not a command — so `cluade.lua` keeps only the wiring and the commands are testable without a terminal. `/todos` prints the session task list (`[status] content` per line) or `No todo list.` when there is none.
+- **`/plan`** toggles plan mode on `config.plan` (`/plan on` / `/plan off` force it): the main agent's toolset becomes read-only (the same `read`/`grep`/`glob`/`web_*`/`compact`/`session_search` set as a plan subagent, §4.8) while the REPL prompt shows `(plan) `.
 - **`/goal [text|clear]`** sets, shows (`Goal: …` / `No goal set.`) or clears `session.goal`, which the augmentations show back to the model (§4.4). Like `/name`, it saves right away when the session has messages (nothing is written in an ephemeral run); `/new` drops the goal and `/resume` restores the stored one.
 - **`/compact`** asks the running agent to call the `compact` tool right now, reusing the model-driven summarizer instead of duplicating it in the REPL, then saves the session (nothing is written in an ephemeral run).
+- **`/search <query>`** prints the saved sessions whose text matches `query` (case-insensitive, literal), one per line as `<id>  <title>  [<role>]  <snippet>` (§7.2 `Store.search_sessions`), or `No sessions match: <query>`. It searches the stored session files, so only sessions already saved (every `agent:run()` saves) are matched.
 
 ### 3.5 Status Bar
 
@@ -352,7 +353,7 @@ no matter how long the session runs, and survive compaction within a run.
 Three levels: `allow` (auto-execute), `ask` (prompt user `[y/N]`), `deny` (refuse with error).
 
 Effective defaults come from `DEFAULT_PERMISSIONS` in `tools.lua`:
-- `allow`: `read`, `write`, `edit`, `bash`, `glob`, `grep`, `web_search`, `web_fetch`, `compact`, `skill`, `subagent`, `ask`, `set_title`, `todo_write`, `job_output`, `job_kill`, `job_list`
+- `allow`: `read`, `write`, `edit`, `bash`, `glob`, `grep`, `web_search`, `web_fetch`, `compact`, `skill`, `subagent`, `ask`, `set_title`, `todo_write`, `job_output`, `job_kill`, `job_list`, `session_search`
 - `ask`: none by default (set per-tool in `config.json`)
 
 A `permissions` block in `config.json` overrides these per-tool (applied in
@@ -403,7 +404,7 @@ explicit, operator-controlled knob — fitting for a constrained device.
 
 **Modes** (after opencode's plan/build):
 - `build` (default) — full toolset; can create/edit/delete files unattended.
-- `plan` — read-only toolset (`read`/`grep`/`glob`/`web_*`); for research/review.
+- `plan` — read-only toolset (`read`/`grep`/`glob`/`web_*`/`compact`/`session_search`); for research/review.
 
 **Plan mode is not subagent-only.** `Agent._tool_names(config)` gates the
 read-only set on `config.plan` alone, so `--plan` on the command line (or the
@@ -472,7 +473,7 @@ wrap it in `extra_body` (that key does nothing).
 3. **Executors** — actual tool implementations.
 4. **Post-execute cap** — `Tools.execute` runs one guard over every executor's `output` except `read` (which has its own window caps). Above `Tools.SPILL_THRESHOLD` (8192 bytes) `Tools.cap_output` writes the full text to `<cwd>/.cluade/spill/<UTC stamp>.log` via `Tools.spill`, and the inline result keeps only head (4096) + a `[... N bytes omitted; full output saved to .cluade/spill/....log; read it with the read tool]` pointer + tail (1024). The spill directory drops its own `.gitignore` so spills never dirty `git status`; when the workspace is not writable the output is cut to head+tail with a `[... output truncated; workspace is not writable for a spill]` marker instead. Spilling also re-estimates the token count of the returned result.
 
-### 6.2 Tool Catalog (14 tools)
+### 6.2 Tool Catalog (15 tools)
 
 | Tool | Description | Required Params | Optional Params |
 |------|-------------|-----------------|-----------------|
@@ -490,6 +491,7 @@ wrap it in `extra_body` (that key does nothing).
 | `job_output` | Read a background job's new output and status | `job_id` | `wait` (seconds, max 60) |
 | `job_kill` | Terminate a running background job | `job_id` | — |
 | `job_list` | List this process's background jobs | — | — |
+| `session_search` | Search prior sessions for a text match | `query` | — |
 
 ### 6.3 Executor Details
 
@@ -521,6 +523,8 @@ wrap it in `extra_body` (that key does nothing).
 
 **`job_list`**: One line per job, oldest first: `<id> [bash] <status> — <label>`, where the label is the command's first line trimmed to 60 chars. An empty registry prints `(no background jobs)`.
 
+**`session_search`**: Case-insensitive literal search over saved session files (`Store.search_sessions`, §7.2). The sessions directory comes from `Tools.set_sessions_dir`, fed from `config.sessions_dir` by `Agent:init`, and falls back to `~/.cluade/sessions`. Per session (newest first) it returns the first `user`/`assistant` message containing the query — or the title with role `title` when only the title matches — formatted as `Session <id> — <title> [<role>]` plus an indented snippet (60 chars either side of the match, whitespace collapsed). At most 5 sessions; no hit yields the bare `(no matching sessions)`, and a missing or empty `query` is an error. It only reads the session files, so it is safe in the plan-mode toolset (§4.8) and its default permission is `allow`.
+
 The job registry lives in memory in `tools.lua` (`Tools._reset_jobs()` clears it; `Tools._job_start` starts one), so it is per-process: the three job tools are dropped from a `--subagent` run's toolset, whose registry would be empty (§4.8).
 
 ### 6.4 Token Estimation
@@ -544,7 +548,8 @@ Merge order: hardcoded defaults → `~/.cluade/config.json` → `./.cluade/confi
 - Sessions stored at `~/.cluade/sessions/<id>.json`.
 - ID format: `YYYYMMDD-HHMMSS-NNNN`.
 - Saved after every `agent:run()` call (crash recovery).
-- `list_sessions()` parses `ls -t *.json` for summary views.
+- `list_sessions()` parses `ls -t *.json` for summary views; each row also carries `path`, the file the row came from.
+- `search_sessions(sessions_dir, query, limit)` returns `{ id, title, role, snippet }` per matching session — the first matching `user`/`assistant` message, or the title with role `title`, newest first, at most `limit` (default 5) entries. The match is a case-insensitive literal substring (a cheap prefilter on the raw JSON bytes skips files that cannot match before decoding). An empty query returns nothing. It backs both the `session_search` tool (§6.3) and the REPL's `/search` (§3.4).
 - `last_session` pointer at `~/.cluade/last_session`.
 
 ---

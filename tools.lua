@@ -1,4 +1,5 @@
 local json = require("vendor.json")
+local Store = require("store")
 
 -- Browser-like request headers for the web tools. Many sites (and naive bot
 -- checkers) reject a bare curl: an Edge UA plus the Accept / Sec-CH-UA /
@@ -106,6 +107,7 @@ local DEFAULT_PERMISSIONS = {
   job_output = "allow",
   job_kill   = "allow",
   job_list   = "allow",
+  session_search = "allow",
   skill      = "allow",
   subagent   = "allow",
   ask        = "allow",
@@ -115,6 +117,14 @@ local DEFAULT_PERMISSIONS = {
 -- Used to spawn subagents as child processes.
 local self_cmd = nil
 function Tools.set_self_cmd(cmd) self_cmd = cmd end
+
+-- Where session_search looks for saved sessions; set by Agent:init from
+-- config.sessions_dir (falls back to the default location).
+local sessions_dir = nil
+function Tools.set_sessions_dir(dir) sessions_dir = dir end
+local function _sessions_dir()
+  return sessions_dir or ((os.getenv("HOME") or "/tmp") .. "/.cluade/sessions")
+end
 
 -- Build the child invocation for a subagent: cluade in --subagent mode (quiet +
 -- ephemeral + dangercheck-as-deny), read-only when mode is "plan". The prompt is
@@ -411,6 +421,21 @@ DEFS.job_list = {
     name = "job_list",
     description = "List the background jobs of this process with their status and command label.",
     parameters = { type = "object", properties = {} },
+  },
+}
+
+DEFS.session_search = {
+  type = "function",
+  ["function"] = {
+    name = "session_search",
+    description = "Search prior cluade sessions for a text match and return the strongest matching message per session (newest first).",
+    parameters = {
+      type = "object",
+      properties = {
+        query = { type = "string", description = "Literal text to search for (case-insensitive)" },
+      },
+      required = { "query" },
+    },
   },
 }
 
@@ -1148,6 +1173,26 @@ function Tools.execute_set_title(cwd, params)
   return ({ status = "titled", title = t }), _token_estimate(t)
 end
 
+function Tools.execute_session_search(cwd, params)
+  local q = params and params.query
+  if type(q) ~= "string" or q == "" then
+    local msg = "session_search requires a non-empty 'query'"
+    return ({ status = "error", error = msg }), _token_estimate(msg)
+  end
+  local hits = Store.search_sessions(_sessions_dir(), q, 5)
+  if #hits == 0 then
+    local text = "(no matching sessions)"
+    return ({ status = "ok", output = text }), _token_estimate(text)
+  end
+  local lines = {}
+  for _, h in ipairs(hits) do
+    lines[#lines + 1] = "Session " .. h.id .. " — " .. h.title
+      .. " [" .. h.role .. "]\n  " .. h.snippet
+  end
+  local text = table.concat(lines, "\n")
+  return ({ status = "ok", output = text }), _token_estimate(text)
+end
+
 function Tools.execute_job_output(cwd, params)
   local job = _jobs[(params and params.job_id) or ""]
   if not job then
@@ -1279,6 +1324,7 @@ local EXECUTORS = {
   job_output  = Tools.execute_job_output,
   job_kill    = Tools.execute_job_kill,
   job_list    = Tools.execute_job_list,
+  session_search = Tools.execute_session_search,
 }
 
 function Tools.get_definitions(names)
