@@ -22,7 +22,14 @@ local function has(list, name)
   return false
 end
 
--- Fixtures: two content-bearing sessions.
+-- Fixtures: content-bearing sessions.
+Store.save_session(sessions_dir, "s3", {
+  id = "s3", cwd = "/z", created = "2026-12-03 10:00:00", title = "Quotes",
+  messages = {
+    { role = "user", content = 'he said "hola" loudly' },
+    { role = "assistant", content = "la ruta es C:\\Users\\x en windows" },
+  },
+})
 Store.save_session(sessions_dir, "s1", {
   id = "s1", cwd = "/x", created = "2026-12-01 10:00:00", title = "Firewall setup",
   messages = {
@@ -54,6 +61,14 @@ do
   ok(#Store.search_sessions(sessions_dir, "zzz") == 0, "no match returns nothing")
   ok(#Store.search_sessions(sessions_dir, "") == 0, "an empty query returns nothing")
   ok(#Store.search_sessions(sessions_dir, "a", 1) <= 1, "limit caps the results")
+  -- JSON-escaped characters in the query (quotes, backslashes) still match:
+  -- the raw-bytes prefilter must look for the escaped form too.
+  local quoted = Store.search_sessions(sessions_dir, 'said "hola"')
+  ok(#quoted == 1 and quoted[1].id == "s3", "a quoted query matches")
+  ok(quoted[1].snippet:find('said "hola"', 1, true) ~= nil,
+    "the quoted snippet contains the match")
+  local winpath = Store.search_sessions(sessions_dir, "C:\\Users\\x")
+  ok(#winpath == 1 and winpath[1].id == "s3", "a backslash query matches")
 end
 
 -- 2. Toolset and the session_search tool.
@@ -70,8 +85,8 @@ do
   ok(r.status == "ok", "session_search succeeds")
   ok(r.output:find("s1", 1, true) ~= nil and r.output:find("Firewall setup", 1, true) ~= nil,
     "the tool output names the session and its title")
-  ok(r.output:find("iptables", 1, true) == nil or r.output:find("s1", 1, true) ~= nil,
-    "the snippet is shown")
+  ok(r.output:find("rutas de firewall", 1, true) ~= nil,
+    "the matching snippet is shown")
   local miss = T.execute(base, "session_search", { query = "zzz" })
   ok(miss.status == "ok" and miss.output == "(no matching sessions)", "no match is reported")
   local bad = T.execute(base, "session_search", {})

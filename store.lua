@@ -269,11 +269,16 @@ function Store.search_sessions(sessions_dir, query, limit)
   if type(query) ~= "string" or query == "" then return {} end
   limit = limit or 5
   local needle = query:lower()
+  -- The raw file holds JSON: also look for the escaped form of the query so a
+  -- literal containing quotes, backslashes or control chars is not missed.
+  local escaped = json.encode(query):sub(2, -2):lower()
   local out = {}
   for _, s in ipairs(Store.list_sessions(sessions_dir)) do
     local raw = s.path and _read_file(s.path)
     -- Cheap prefilter on the JSON bytes; text matches are literal in the file.
-    if raw and raw:lower():find(needle, 1, true) then
+    local hit_raw = raw
+      and (raw:lower():find(needle, 1, true) or raw:lower():find(escaped, 1, true))
+    if hit_raw then
       local ok, parsed = pcall(json.decode, raw)
       if ok and type(parsed) == "table" then
         local title = parsed.title or s.title

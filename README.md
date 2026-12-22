@@ -161,7 +161,7 @@ The REPL uses `lineedit.lua` for raw-terminal input:
 - **`/plan`** toggles plan mode on `config.plan` (`/plan on` / `/plan off` force it): the main agent's toolset becomes read-only (the same `read`/`grep`/`glob`/`web_*`/`compact`/`session_search` set as a plan subagent, §4.8) while the REPL prompt shows `(plan) `.
 - **`/goal [text|clear]`** sets, shows (`Goal: …` / `No goal set.`) or clears `session.goal`, which the augmentations show back to the model (§4.4). Like `/name`, it saves right away when the session has messages (nothing is written in an ephemeral run); `/new` drops the goal and `/resume` restores the stored one.
 - **`/compact`** asks the running agent to call the `compact` tool right now, reusing the model-driven summarizer instead of duplicating it in the REPL, then saves the session (nothing is written in an ephemeral run).
-- **`/search <query>`** prints the saved sessions whose text matches `query` (case-insensitive, literal), one per line as `<id>  <title>  [<role>]  <snippet>` (§7.2 `Store.search_sessions`), or `No sessions match: <query>`. It searches the stored session files, so only sessions already saved (every `agent:run()` saves) are matched.
+- **`/search <query>`** prints the saved sessions whose text matches `query` (case-insensitive, literal, ASCII-only case folding), one per line as `<id>  <title>  [<role>]  <snippet>` (§7.2 `Store.search_sessions`), or `No sessions match: <query>`. It searches the stored session files, so only sessions already saved (every `agent:run()` saves) are matched.
 
 ### 3.5 Status Bar
 
@@ -549,7 +549,7 @@ Merge order: hardcoded defaults → `~/.cluade/config.json` → `./.cluade/confi
 - ID format: `YYYYMMDD-HHMMSS-NNNN`.
 - Saved after every `agent:run()` call (crash recovery).
 - `list_sessions()` parses `ls -t *.json` for summary views; each row also carries `path`, the file the row came from.
-- `search_sessions(sessions_dir, query, limit)` returns `{ id, title, role, snippet }` per matching session — the first matching `user`/`assistant` message, or the title with role `title`, newest first, at most `limit` (default 5) entries. The match is a case-insensitive literal substring (a cheap prefilter on the raw JSON bytes skips files that cannot match before decoding). An empty query returns nothing. It backs both the `session_search` tool (§6.3) and the REPL's `/search` (§3.4).
+- `search_sessions(sessions_dir, query, limit)` returns `{ id, title, role, snippet }` per matching session — the first matching `user`/`assistant` message, or the title with role `title`, newest first, at most `limit` (default 5) entries. The match is a case-insensitive literal substring, where case folding is ASCII-only (Lua 5.1 `lower()`), so non-ASCII letters only match byte-for-byte (a cheap prefilter on the raw JSON bytes, which checks both the query and its JSON-escaped form so quotes, backslashes and control chars still match, skips files that cannot match before decoding). An empty query returns nothing. It backs both the `session_search` tool (§6.3) and the REPL's `/search` (§3.4).
 - `last_session` pointer at `~/.cluade/last_session`.
 
 ---
