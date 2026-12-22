@@ -157,7 +157,7 @@ The REPL uses `lineedit.lua` for raw-terminal input:
 - **Bracketed paste**: multi-line blocks pasted in one go (newlines converted to `\n`).
 - **Ctrl+C**: prints `^C` and re-prompts; terminal restored on errors.
 - **Ctrl+D**: on empty line exits the REPL.
-- **Slash commands**: `/help`, `/exit`, `/sessions`, `/resume <id>`, `/new`, `/name <title>`, `/model <name>`. They live in `commands.lua` behind `Commands.handle(line, ctx)`, which takes the live state (`config`, `sessions_dir`, `session`, `out`) and returns `"continue"`, `"exit"`, or `nil` when the line is not a command — so `cluade.lua` keeps only the wiring and the commands are testable without a terminal.
+- **Slash commands**: `/help`, `/exit`, `/sessions`, `/resume <id>`, `/new`, `/name <title>`, `/model <name>`, `/todos`. They live in `commands.lua` behind `Commands.handle(line, ctx)`, which takes the live state (`config`, `sessions_dir`, `session`, `out`) and returns `"continue"`, `"exit"`, or `nil` when the line is not a command — so `cluade.lua` keeps only the wiring and the commands are testable without a terminal. `/todos` prints the session task list (`[status] content` per line) or `No todo list.` when there is none.
 
 ### 3.5 Status Bar
 
@@ -243,15 +243,21 @@ as **limited** (all four skills shell out to Python) while `claude-api` is
 ### 4.4 Agent:run(session, input)
 
 Before the first step, the agent reads project instructions (see §4.6) and lists
-discovered skills (§4.3) into the system prompt.
+discovered skills (§4.3) into the system prompt. The same per-turn augmentations
+(`Agent:_augmentations(want_title, session)`) also carry the session goal
+(`session.goal`, when set) and the session task list (`session.todos`, when
+non-empty) as `Current todo list (update it with todo_write, ...)` followed by
+one `[status] content` line per item — so after a compaction or a resume the
+model still knows the plan.
 
 Each step (the on-screen counter is a plain `[step N]`, not `N/M`):
 1. Call `llm:chat(messages, tool_defs)` — captures `reasoning_content` (thinking mode output).
-2. If tool_calls: for each, check permission, prompt user if `ask`, execute, append result, and feed the call's normalized signature + error status to the loop detector (§4.5).
+2. If tool_calls: for each, check permission, prompt user if `ask`, execute, append result, and feed the call's normalized signature + error status to the loop detector (§4.5). A `todo_write` result (status `todos`) replaces `session.todos` and resets the nudge counter; an error result leaves the list untouched.
 3. After the step's tool calls, consult the loop detector — it may inject a warning to the model or stop the turn.
 4. If `finish_reason == "stop"` — break.
 5. At 85% context threshold: prune old tool results (below), then nudge LLM to call `compact(summary)` to free context.
-6. Persist session after each run.
+6. If `session.todos` still has an open item, bump the unchanged-list counter; at `Agent.TODO_NUDGE_STEPS` (16) the counter resets and a `role="user"` `<system-reminder>` is appended telling the model to reconcile the list with `todo_write` (or clear it with `todos: []`), and `[todo nudge: list unchanged for 16 steps]` is printed. A fully completed (or cleared) list resets the counter.
+7. Persist session after each run.
 
 **Old tool-result pruner.** The deterministic, model-free first line of defense for a
 filling context: when the step's estimate crosses `context_limit * compact_threshold`,
@@ -310,7 +316,7 @@ no matter how long the session runs, and survive compaction within a run.
 Three levels: `allow` (auto-execute), `ask` (prompt user `[y/N]`), `deny` (refuse with error).
 
 Effective defaults come from `DEFAULT_PERMISSIONS` in `tools.lua`:
-- `allow`: `read`, `write`, `edit`, `bash`, `glob`, `grep`, `web_search`, `web_fetch`, `compact`, `skill`, `subagent`, `ask`
+- `allow`: `read`, `write`, `edit`, `bash`, `glob`, `grep`, `web_search`, `web_fetch`, `compact`, `skill`, `subagent`, `ask`, `set_title`, `todo_write`
 - `ask`: none by default (set per-tool in `config.json`)
 
 A `permissions` block in `config.json` overrides these per-tool (applied in
@@ -438,6 +444,7 @@ wrap it in `extra_body` (that key does nothing).
 | `web_fetch` | Fetch URL content | `url` | — |
 | `compact` | Free context by summarizing conversation | `summary` | — |
 | `skill` | Load SKILL.md instructions for a skill | `name` | — |
+| `todo_write` | Replace the session task list (whole list) | `todos` | — |
 
 ### 6.3 Executor Details
 
@@ -460,6 +467,8 @@ wrap it in `extra_body` (that key does nothing).
 **`compact`**: LLM-driven context compaction. When called with a `summary`, the agent prunes conversation history after the system prompt, replacing it with the summary. LLM decides when to call it (nudged at 85% context threshold).
 
 **`skill`**: Scans `~/.cluade/skills/` and `./.cluade/skills/` for `SKILL.md` files. Parses YAML frontmatter (name, description) via Lua patterns. Returns the full skill body for injection into the conversation.
+
+**`todo_write`**: Whole-list replacement for the session's task list — there are no ids, every call passes the complete array (an empty `todos: []` clears it). Each item is `{ content, status }` with `status` one of `pending`/`in_progress`/`completed`; at most one item may be `in_progress` and duplicate `content` is rejected, as are missing content or an unknown status (`invalid arguments: ...`). On success it returns status `todos` with the normalized list on `result.todos` (which the run loop assigns to `session.todos`, §4.4) and the text `Updated todo list: P pending, I in progress, C completed.` followed by one `- [status] content` line per item. Excluded from ephemeral runs (`--subagent`/`--no-session`) like `set_title`, since it writes to a persisted session.
 
 ### 6.4 Token Estimation
 

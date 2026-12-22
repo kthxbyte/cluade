@@ -13,7 +13,7 @@ function Commands.handle(line, ctx)
   local config, sessions_dir, session = ctx.config, ctx.sessions_dir, ctx.session
 
   if line == "/help" then
-    out(c.dim("Commands: /help /exit /sessions /resume <id> /new /name <title> /model <name>"))
+    out(c.dim("Commands: /help /exit /sessions /resume <id> /new /name <title> /model <name> /todos"))
     return "continue"
   elseif line == "/exit" then
     out(c.cyan("Exiting..."))
@@ -68,6 +68,15 @@ function Commands.handle(line, ctx)
       Store.save_session(sessions_dir, session.id, session)
     end
     out(c.cyan("Model set to: " .. model))
+    return "continue"
+  elseif line == "/todos" then
+    if type(session.todos) ~= "table" or #session.todos == 0 then
+      out("No todo list.")
+    else
+      for _, t in ipairs(session.todos) do
+        out("[" .. t.status .. "] " .. t.content)
+      end
+    end
     return "continue"
   end
   return nil

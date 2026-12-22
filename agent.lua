@@ -143,14 +143,15 @@ function Agent._tool_names(config)
     return { "read", "grep", "glob", "web_search", "web_fetch" }
   end
   local names = { "read", "write", "edit", "bash", "glob", "grep",
-    "web_search", "web_fetch", "compact", "skill", "subagent", "ask", "set_title" }
+    "web_search", "web_fetch", "compact", "skill", "subagent", "ask", "set_title",
+    "todo_write" }
   -- `subagent`/`ask` need a human, so they're dropped in an unattended --subagent
-  -- run; `set_title` needs a persisted session, so it's dropped in any ephemeral
-  -- run (--subagent or --no-session).
+  -- run; `set_title`/`todo_write` write to a persisted session, so they're
+  -- dropped in any ephemeral run (--subagent or --no-session).
   local out = {}
   for _, n in ipairs(names) do
     local drop = ((n == "subagent" or n == "ask") and config.subagent)
-      or (n == "set_title" and config.ephemeral)
+      or ((n == "set_title" or n == "todo_write") and config.ephemeral)
     if not drop then out[#out + 1] = n end
   end
   return out
@@ -253,10 +254,23 @@ end
 -- from this marker onward is regenerated each run, so it never accumulates.
 local AUGMENT_MARK = "\n\n-- cluade session context (rebuilt each turn) --\n\n"
 
--- The per-turn additions to the system message: the available-skills list and
--- the ./CLAUDE.md instructions. Recomputed fresh every run so they appear
--- exactly once regardless of how many turns or resumes a session has had.
-function Agent:_augmentations(want_title)
+-- Steps an open todo list may stay unchanged before the model is nudged to
+-- reconcile it. A seam: tests lower it.
+Agent.TODO_NUDGE_STEPS = 16
+
+local function _todo_lines(todos)
+  local lines = {}
+  for _, t in ipairs(todos) do
+    lines[#lines + 1] = "[" .. tostring(t.status or "pending") .. "] " .. tostring(t.content or "")
+  end
+  return table.concat(lines, "\n")
+end
+
+-- The per-turn additions to the system message: the available-skills list, the
+-- ./CLAUDE.md instructions, and the session goal/todo list when set. Recomputed
+-- fresh every turn so they appear exactly once regardless of how many turns or
+-- resumes a session has had. `session` is optional (older callers pass none).
+function Agent:_augmentations(want_title, session)
   local parts = {}
   local skills = self.tools._scan_skills and self.tools._scan_skills() or {}
   if #skills > 0 then
@@ -268,6 +282,14 @@ function Agent:_augmentations(want_title)
   end
   local instructions = self:_read_instructions()
   if instructions then parts[#parts + 1] = instructions end
+  if session and type(session.goal) == "string" and #session.goal > 0 then
+    parts[#parts + 1] = "Current goal (keep working toward it until the user changes or clears it):\n"
+      .. session.goal
+  end
+  if session and type(session.todos) == "table" and #session.todos > 0 then
+    parts[#parts + 1] = "Current todo list (update it with todo_write, passing the complete replacement array):\n"
+      .. _todo_lines(session.todos)
+  end
   if want_title then
     parts[#parts + 1] = "Name this session: once its purpose is clear (after a message or two), call set_title once with a concise 3-6 word title. Decide it yourself; don't ask."
   end
@@ -424,7 +446,7 @@ function Agent:run(session, input)
   local content = messages[1].content
   local mark = content:find(AUGMENT_MARK, 1, true)
   local base = mark and content:sub(1, mark - 1) or content
-  local aug = self:_augmentations((not self.config.ephemeral) and (not session.title or session.title == ""))
+  local aug = self:_augmentations((not self.config.ephemeral) and (not session.title or session.title == ""), session)
   messages[1].content = (#aug > 0) and (base .. AUGMENT_MARK .. aug) or base
 
   if input then
@@ -463,6 +485,7 @@ function Agent:run(session, input)
   local stopped_reason = "limit"
   local last_step = 0
   local detector = LoopDetect.new()
+  local todo_steps = 0
   for step = 1, self.config.max_steps do
     last_step = step
     io.write(c.step("[step " .. step .. "] thinking..."))
@@ -592,7 +615,7 @@ function Agent:run(session, input)
           -- Re-add the per-turn augmentations so the steps remaining in this run
           -- still see the ./CLAUDE.md instructions and skills list. Using the
           -- marker keeps the next turn's rebuild idempotent (no duplication).
-          local aug = self:_augmentations((not self.config.ephemeral) and (not session.title or session.title == ""))
+          local aug = self:_augmentations((not self.config.ephemeral) and (not session.title or session.title == ""), session)
           if #aug > 0 then compact_msg = compact_msg .. AUGMENT_MARK .. aug end
           local new_messages = {
             { role = "system", content = compact_msg },
@@ -609,6 +632,11 @@ function Agent:run(session, input)
         if name == "set_title" and result.status == "titled" then
           -- Set-once: the first title (model's, or a later snippet) sticks.
           if not session.title or session.title == "" then session.title = result.title end
+        end
+
+        if name == "todo_write" and type(result.todos) == "table" then
+          session.todos = result.todos
+          todo_steps = 0
         end
       end
 
@@ -656,6 +684,38 @@ function Agent:run(session, input)
       if est > context_limit * threshold then
         io.write(string.format("\n" .. c.step("[context at %d%% (%d/%d). Consider compacting.]") .. "\n",
           math.floor(est / context_limit * 100), est, context_limit))
+      end
+    end
+
+    -- A todo list with open items that the model has not touched for a while
+    -- drifts out of date: remind it to reconcile the list, in band, so the
+    -- reminder never leaves the history and stays replayable.
+    if type(session.todos) == "table" and #session.todos > 0 then
+      local open = false
+      for _, t in ipairs(session.todos) do
+        if t.status ~= "completed" then open = true end
+      end
+      if open then
+        todo_steps = todo_steps + 1
+        if todo_steps >= Agent.TODO_NUDGE_STEPS then
+          todo_steps = 0
+          local lines = {}
+          for _, t in ipairs(session.todos) do
+            lines[#lines + 1] = "[" .. t.status .. "] " .. json.encode(t.content)
+          end
+          messages[#messages + 1] = { role = "user", content =
+            "<system-reminder>\nAn open task list has remained unchanged while the work continued. "
+            .. "Reconcile it with actual progress before proceeding when the list is still useful. "
+            .. "Invoke `todo_write` with `todos` set to the entire replacement array: move finished work "
+            .. "to `completed` as soon as it finishes, mark work currently underway `in_progress`, and "
+            .. "leave later work `pending`. Rebuild the array when its items no longer match the task. "
+            .. "If tracking adds no value, clear the recorded list with `todos: []`. Keep this "
+            .. "maintenance note out of the response to the user.\n\nCurrent todo list:\n"
+            .. table.concat(lines, "\n") .. "\n</system-reminder>" }
+          io.write(c.step("[todo nudge: list unchanged for " .. Agent.TODO_NUDGE_STEPS .. " steps]") .. "\n")
+        end
+      else
+        todo_steps = 0
       end
     end
   end

@@ -98,6 +98,7 @@ local DEFAULT_PERMISSIONS = {
   web_fetch  = "allow",
   compact    = "allow",
   set_title  = "allow",
+  todo_write = "allow",
   skill      = "allow",
   subagent   = "allow",
   ask        = "allow",
@@ -335,6 +336,32 @@ DEFS.set_title = {
         title = { type = "string", description = "Concise 3-6 word session title" },
       },
       required = { "title" },
+    },
+  },
+}
+
+DEFS.todo_write = {
+  type = "function",
+  ["function"] = {
+    name = "todo_write",
+    description = "Replace the session's task list. Pass the complete list every time: each item needs content and status (pending, in_progress, completed); at most one item may be in_progress. Track multi-step work this way and clear the list with an empty array when done.",
+    parameters = {
+      type = "object",
+      properties = {
+        todos = {
+          type = "array",
+          description = "The complete replacement task list",
+          items = {
+            type = "object",
+            properties = {
+              content = { type = "string", description = "Short, concrete task description" },
+              status = { type = "string", enum = { "pending", "in_progress", "completed" }, description = "Task state" },
+            },
+            required = { "content", "status" },
+          },
+        },
+      },
+      required = { "todos" },
     },
   },
 }
@@ -959,6 +986,53 @@ function Tools.execute_set_title(cwd, params)
   return ({ status = "titled", title = t }), _token_estimate(t)
 end
 
+local TODO_STATES = { pending = true, in_progress = true, completed = true }
+
+local function _todo_error(msg)
+  return ({ status = "error", error = "invalid arguments: " .. msg }), _token_estimate(msg)
+end
+
+-- Returns a "todos" status the run loop applies to session.todos: the whole
+-- list is replaced each call (no ids), so the model always passes the complete
+-- array. Errors are reported as a tool error, leaving the session list alone.
+function Tools.execute_todo_write(cwd, params)
+  local todos = params and params.todos
+  if type(todos) ~= "table" then
+    return _todo_error("todos must be an array")
+  end
+  local out, seen = {}, {}
+  local pending, progress, done = 0, 0, 0
+  for i, item in ipairs(todos) do
+    if type(item) ~= "table" then
+      return _todo_error("todos[" .. (i - 1) .. "] must be an object")
+    end
+    if type(item.content) ~= "string" or item.content == "" then
+      return _todo_error("todos[" .. (i - 1) .. "].content must be a non-empty string")
+    end
+    if seen[item.content] then
+      return _todo_error('duplicates "' .. item.content .. '"')
+    end
+    seen[item.content] = true
+    if not TODO_STATES[item.status] then
+      return _todo_error("todos[" .. (i - 1) .. "].status must be pending, in_progress or completed")
+    end
+    if item.status == "pending" then pending = pending + 1 end
+    if item.status == "in_progress" then progress = progress + 1 end
+    if item.status == "completed" then done = done + 1 end
+    out[#out + 1] = { content = item.content, status = item.status }
+  end
+  if progress > 1 then
+    return _todo_error("at most one task may be in_progress (got " .. progress .. ")")
+  end
+  local lines = { string.format(
+    "Updated todo list: %d pending, %d in progress, %d completed.", pending, progress, done) }
+  for _, t in ipairs(out) do
+    lines[#lines + 1] = "- [" .. t.status .. "] " .. t.content
+  end
+  local text = table.concat(lines, "\n")
+  return ({ status = "todos", todos = out, output = text }), _token_estimate(text)
+end
+
 -- === registry ===
 
 local EXECUTORS = {
@@ -975,6 +1049,7 @@ local EXECUTORS = {
   subagent    = Tools.execute_subagent,
   ask         = Tools.execute_ask,
   set_title   = Tools.execute_set_title,
+  todo_write  = Tools.execute_todo_write,
 }
 
 function Tools.get_definitions(names)
