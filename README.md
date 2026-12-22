@@ -423,7 +423,7 @@ wrap it in `extra_body` (that key does nothing).
 | `bash` | Execute shell command | `command` | `workdir` |
 | `glob` | Find files by glob pattern | `pattern` | `path` |
 | `grep` | Search files with regex | `pattern` | `path`, `include` |
-| `web_search` | DuckDuckGo HTML search | `query` | — |
+| `web_search` | DuckDuckGo (lite endpoint) | `query` | — |
 | `web_fetch` | Fetch URL content | `url` | — |
 | `compact` | Free context by summarizing conversation | `summary` | — |
 | `skill` | Load SKILL.md instructions for a skill | `name` | — |
@@ -442,7 +442,7 @@ wrap it in `extra_body` (that key does nothing).
 
 **`grep`**: Runs `grep -rn` with optional `--include` filter, capped at 100 lines.
 
-**`web_search`**: Fetches DuckDuckGo HTML with the browser header set (`BROWSER_HEADERS` in `tools.lua`), parses result links and snippets.
+**`web_search`**: Fetches `lite.duckduckgo.com/lite/?q=...` with the browser header set (`BROWSER_HEADERS` in `tools.lua`), unwraps the `?uddg=` redirect on each hit, and strips the markup off titles/snippets. (The `html.duckduckgo.com` page serves a bot challenge to plain clients; lite is the scrape-friendly endpoint.)
 
 **`web_fetch`**: Fetches URL with the browser header set (Edge UA, Accept, Sec-CH-UA, Sec-Fetch-*; compression negotiated by curl via `--compressed`), 15s timeout, caps response at 32KB.
 
@@ -591,7 +591,7 @@ To add a **new skill**:
 ## 14. Known Limitations
 
 1. **thinking mode** — sent when `config.thinking ~= false` (default: enabled). Standard OpenAI models ignore unknown fields.
-2. **web_search parsing** — scrapes DuckDuckGo HTML; brittle against markup changes.
+2. **web_search parsing** — scrapes DuckDuckGo Lite HTML; brittle against markup changes, and the endpoint can still bot-challenge a heavily used IP.
 3. **No streaming** — responses received in full; no progressive output.
 4. **Token estimation** — `#text / 3.5` is inaccurate for non-English or code-heavy content.
 5. **glob with `**`** — collapses the trailing segment to a `find -name` glob; intermediate path structure in the pattern (e.g. `a/**/b/*.lua`) is not enforced, only the final name and the search root. The pattern is passed to `find` as a quoted argument (never expanded by the shell), so a wildcard in a directory component of a non-recursive pattern is rejected with an error — use `**` instead.

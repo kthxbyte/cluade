@@ -20,14 +20,51 @@ local function with_stub(fn, impl)
   if not good then print("  FAIL- stubbed case raised: " .. tostring(err)); fail = fail + 1 end
 end
 
--- A canned DuckDuckGo result page in the shape the scraper consumes.
+-- A canned DuckDuckGo Lite result page (trimmed from a real response): each
+-- result is a result-link anchor whose href wraps the target in ?uddg=, then a
+-- result-snippet cell, then a link-text cell.
 local CANNED = [[
-<div class="result">
-  <a class="result__a" href="#">Lua 5.1 manual</a>
-  <a class="result__snippet">Reference manual</a>
-  <a href="https://www.lua.org/manual/5.1/"></a>
-</div>
+<table>
+  <tr>
+    <td>1.&nbsp;</td>
+    <td>
+      <a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.lua.org%2Fmanual%2F5.1%2F&amp;rut=142778c5" class='result-link'>Lua 5.1 Reference Manual - contents</a>
+    </td>
+  </tr>
+  <tr>
+    <td>&nbsp;&nbsp;&nbsp;</td>
+    <td class='result-snippet'>
+      <b>Lua</b> <b>5.1</b> Reference Manual. The <b>reference</b> manual is the official definition.
+    </td>
+  </tr>
+  <tr>
+    <td>&nbsp;&nbsp;&nbsp;</td>
+    <td>
+      <span class='link-text'>www.lua.org/manual/5.1/</span>
+    </td>
+  </tr>
+  <tr>
+    <td>2.&nbsp;</td>
+    <td>
+      <a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fgithub.com%2Franrhos%2FLua%2DDocuments%2Fblob%2Fmain%2FLua%25205.1%2520Reference%2520Manual.pdf&amp;rut=bee7b7" class='result-link'><span class="result__type">PDF</span> Lua 5.1 Reference Manual.pdf - GitHub</a>
+    </td>
+  </tr>
+  <tr>
+    <td>&nbsp;&nbsp;&nbsp;</td>
+    <td class='result-snippet'>
+      1 - Introduction <b>Lua</b> is an extension programming language.
+    </td>
+  </tr>
+</table>
 ]]
+
+local EMPTY = [[
+<table><tr><td>No results.</td></tr></table>
+]]
+
+local function count_links(s)
+  return select(2, s:gsub("\n  https?://", ""))
+end
 
 -- 1. Query is URL-encoded and results are scraped through the seam.
 if type(T._http_get) == "function" then
@@ -35,14 +72,28 @@ if type(T._http_get) == "function" then
   with_stub(function()
     local r = T.execute("/tmp", "web_search", { query = "lua 5.1 & routers" })
     ok(r.status == "ok", "web_search succeeds against the stubbed transport")
-    ok(r.output:find("Lua 5.1 manual", 1, true) ~= nil, "the title is extracted")
-    ok(r.output:find("https://www.lua.org/manual/5.1/", 1, true) ~= nil, "the link is extracted")
+    ok(r.output:find("Lua 5.1 Reference Manual - contents", 1, true) ~= nil, "the title is extracted")
+    ok(r.output:find("https://www.lua.org/manual/5.1/", 1, true) ~= nil,
+      "the uddg-wrapped link is unwrapped to the real URL")
+    ok(r.output:find("duckduckgo.com/l/", 1, true) == nil, "no redirect wrapper leaks into the output")
+    ok(r.output:find("official definition", 1, true) ~= nil, "the snippet is extracted")
+    ok(r.output:find("<b>", 1, true) == nil, "markup is stripped from the text")
+    ok(r.output:find("result__type", 1, true) == nil, "inline tags are stripped from the title")
+    ok(count_links(r.output) == 2, "both results are reported (got " .. count_links(r.output) .. ")")
   end, function(url)
     seen_url = url
     return CANNED
   end)
-  ok(seen_url == "https://html.duckduckgo.com/html/?q=lua+5.1+%26+routers",
-    "the query is URL-encoded (got " .. tostring(seen_url) .. ")")
+  ok(seen_url == "https://lite.duckduckgo.com/lite/?q=lua+5.1+%26+routers",
+    "the lite endpoint is queried with an encoded query (got " .. tostring(seen_url) .. ")")
+end
+
+-- 1b. A page with no result blocks reports (no results), not garbage.
+if type(T._http_get) == "function" then
+  with_stub(function()
+    local r = T.execute("/tmp", "web_search", { query = "zzz" })
+    ok(r.status == "ok" and r.output == "(no results)", "an empty result page yields (no results)")
+  end, function() return EMPTY end)
 end
 
 -- 2. A transport failure becomes an error result, not a crash.

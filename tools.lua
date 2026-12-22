@@ -221,7 +221,7 @@ DEFS.web_search = {
   type = "function",
   ["function"] = {
     name = "web_search",
-    description = "Search the web using DuckDuckGo HTML and return results.",
+    description = "Search the web (DuckDuckGo) and return results.",
     parameters = {
       type = "object",
       properties = {
@@ -371,6 +371,59 @@ local function _url_encode(s)
     if ch == " " then return "+" end
     return string.format("%%%02X", ch:byte())
   end))
+end
+
+-- Percent-decode a URL or form value ("+" becomes a space).
+local function _url_decode(s)
+  s = tostring(s):gsub("%+", " ")
+  return (s:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end))
+end
+
+-- Decode the handful of HTML entities the result pages emit.
+local function _html_unescape(s)
+  return (s:gsub("&(#?%w+);", function(e)
+    if e == "amp" then return "&" end
+    if e == "lt" then return "<" end
+    if e == "gt" then return ">" end
+    if e == "quot" then return '"' end
+    if e == "apos" then return "'" end
+    if e == "nbsp" then return " " end
+    if e:match("^#%d+$") then return string.char(tonumber(e:sub(2)) % 256) end
+    if e:match("^#x%x+$") then return string.char(tonumber(e:sub(3), 16) % 256) end
+    return nil   -- unknown entity: leave it untouched
+  end))
+end
+
+-- Result markup to plain text: drop tags, decode entities, collapse whitespace
+-- onto one line.
+local function _plain_text(s)
+  local out = (s or ""):gsub("<[^>]*>", " ")
+  out = _html_unescape(out)
+  return (out:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- DuckDuckGo Lite results: each one is an anchor tagged class='result-link'
+-- whose href wraps the target URL in ?uddg=<urlencoded>, followed by a
+-- result-snippet cell. The html.duckduckgo.com endpoint serves a bot challenge
+-- to many clients; lite.duckduckgo.com is the scrape-friendly page.
+local function _ddg_lite_results(html)
+  local out = {}
+  local pos = 1
+  while true do
+    local s, e, href, title = html:find(
+      "<a[^>]*href=\"([^\"]+)\"[^>]*class='result%-link'[^>]*>(.-)</a>", pos)
+    if not s then break end
+    local next_s = html:find("<a[^>]*class='result%-link'", e + 1)
+    local block = html:sub(e + 1, (next_s or #html + 1) - 1)
+    local wrapped = href:match("uddg=([^&]+)")
+    out[#out + 1] = {
+      title = _plain_text(title),
+      snippet = _plain_text(block:match("class='result%-snippet'>(.-)</td>")),
+      link = wrapped and _url_decode(wrapped) or href,
+    }
+    pos = e + 1
+  end
+  return out
 end
 
 -- The curl invocation for one GET: the browser header set plus the response
@@ -603,14 +656,14 @@ function Tools.execute_grep(cwd, params)
 end
 
 function Tools.execute_web_search(cwd, params)
-  local url = "https://html.duckduckgo.com/html/?q=" .. _url_encode(params.query)
+  local url = "https://lite.duckduckgo.com/lite/?q=" .. _url_encode(params.query)
   local html, err = Tools._http_get(url, 15)
   if not html then
     return ({ status = "error", error = "search failed: " .. tostring(err) }), _token_estimate("search failed")
   end
   local results = {}
-  for title, snippet, link in html:gmatch('result__a[^>]*>([^<]+).-result__snippet">([^<]+).-href="([^"]+)"') do
-    results[#results + 1] = title .. "\n  " .. snippet:gsub("<.->", "") .. "\n  " .. link .. "\n"
+  for _, res in ipairs(_ddg_lite_results(html)) do
+    results[#results + 1] = res.title .. "\n  " .. res.snippet .. "\n  " .. res.link .. "\n"
   end
   if #results == 0 then
     return ({ status = "ok", output = "(no results)" }), _token_estimate("(no results)")
