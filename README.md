@@ -421,7 +421,7 @@ wrap it in `extra_body` (that key does nothing).
 | `read` | Read file, return with line numbers | `filePath` | `offset`, `limit` |
 | `write` | Create/overwrite file | `filePath`, `content` | — |
 | `edit` | Exact string replacement in file | `filePath`, `oldString`, `newString` | `replaceAll` (bool) |
-| `bash` | Execute shell command | `command` | `workdir` |
+| `bash` | Execute shell command | `command` | `workdir`, `timeout` (seconds) |
 | `glob` | Find files by glob pattern | `pattern` | `path` |
 | `grep` | Search files with regex | `pattern` | `path`, `include` |
 | `web_search` | DuckDuckGo (lite endpoint) | `query` | — |
@@ -437,7 +437,7 @@ wrap it in `extra_body` (that key does nothing).
 
 **`edit`**: Reads file, finds `oldString` (plain match). If `replaceAll=true`, does `gsub` with pattern-escaped old string. Otherwise requires exactly one match. Overwrites file.
 
-**`bash`**: `cd <workdir> && <command>`, captures stdout+stderr, appends `[exit code: N]` on non-zero exit. 30-second timeout.
+**`bash`**: `cd <workdir> && <command>`, captures stdout+stderr, appends `[exit code: N]` on non-zero exit. `timeout` (seconds) bounds the command — default 120, clamped to 1–3600 — and is applied by wrapping the command in busybox `timeout N sh -c '<cmd>'`, since a blocking `io.popen` from Lua 5.1 has no other way out: without it a hung command wedges the whole agent. A command killed by that wrapper reports `[timed out after Ns]` instead of `[exit code: 124]`. On a host with no `timeout` binary the command runs unwrapped (unbounded) rather than failing.
 
 **`glob`**: A relative `pattern` resolves against `path` (default cwd); an absolute pattern is used as-is. Detects `**` for recursive mode — searches from the directory before the first wildcard with `find -name <trailing glob>` (matching at any depth). Otherwise uses `ls -d`. Capped at 100 results.
 

@@ -180,6 +180,7 @@ DEFS.bash = {
       properties = {
         command = { type = "string", description = "Shell command to execute" },
         workdir = { type = "string", description = "Working directory for the command" },
+        timeout = { type = "number", description = "Seconds before the command is killed (default 120, max 3600)" },
       },
       required = { "command" },
     },
@@ -417,13 +418,36 @@ local function _write_file(path, content)
   return true
 end
 
+-- Lua 5.1's popen:close() reports only success/failure, never the child's exit
+-- status, so the status is echoed after the command and parsed back out (the
+-- same trick _http_get uses for curl). The subshell keeps an `exit` in the
+-- command -- or a trailing comment -- from ending the wrapper before the
+-- marker is printed.
+local _EXIT_MARK = "__CLUADE_EXIT__"
 local function _run(cmd)
-  local f = io.popen(cmd .. " 2>&1")
+  local f = io.popen("( " .. cmd .. "\n) 2>&1; printf '\\n" .. _EXIT_MARK .. "%s' \"$?\"")
   if not f then return nil, "failed to execute" end
-  local output = f:read("*a")
-  local ok = { f:close() }
-  return output, ok[3]  -- exit code
+  local output = f:read("*a") or ""
+  f:close()
+  local code = output:match(_EXIT_MARK .. "(%d+)%s*$")
+  output = output:gsub("\n?" .. _EXIT_MARK .. "%d+%s*$", "")
+  return output, tonumber(code)
 end
+
+-- busybox timeout: the only way to bound a blocking io.popen from Lua 5.1.
+-- Detected once; a host without `timeout` runs commands unwrapped (documented).
+local _timeout_bin = nil
+local function _have_timeout()
+  if _timeout_bin == nil then
+    _timeout_bin = (os.execute("command -v timeout >/dev/null 2>&1") == 0)
+  end
+  return _timeout_bin
+end
+
+local BASH_TIMEOUT_DEFAULT = 120
+local BASH_TIMEOUT_MAX = 3600
+Tools.BASH_TIMEOUT_DEFAULT = BASH_TIMEOUT_DEFAULT
+Tools.BASH_TIMEOUT_MAX = BASH_TIMEOUT_MAX
 
 -- Percent-encode a query value for a URL (spaces become +, as the DuckDuckGo
 -- HTML form submits them).
@@ -643,9 +667,17 @@ function Tools.execute_bash(cwd, params)
   end
   local command = params.command
   local workdir = params.workdir or cwd
+  local timeout = tonumber(params.timeout) or BASH_TIMEOUT_DEFAULT
+  if timeout < 1 then timeout = 1 end
+  if timeout > BASH_TIMEOUT_MAX then timeout = BASH_TIMEOUT_MAX end
+  timeout = math.floor(timeout)
   local cmd = "cd " .. _shell_escape(workdir) .. " && " .. command
+  if _have_timeout() then
+    cmd = "timeout " .. tostring(timeout) .. " sh -c " .. _shell_escape(cmd)
+  end
   local output, exit_code = _run(cmd)
   local result = output or ""
+  -- (the task-3 shared spill replaces this block in the next task)
   if #result > BASH_SPILL_THRESHOLD then
     local spill = _spill_output(cwd, result)
     if spill then
@@ -660,7 +692,9 @@ function Tools.execute_bash(cwd, params)
         .. result:sub(-BASH_PREVIEW_HALF)
     end
   end
-  if exit_code and exit_code ~= 0 then
+  if exit_code == 124 then
+    result = result .. "\n[timed out after " .. timeout .. "s]"
+  elseif exit_code and exit_code ~= 0 then
     result = result .. "\n[exit code: " .. exit_code .. "]"
   end
   return ({ status = "ok", output = result }), _token_estimate(result)
