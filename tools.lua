@@ -103,6 +103,9 @@ local DEFAULT_PERMISSIONS = {
   compact    = "allow",
   set_title  = "allow",
   todo_write = "allow",
+  job_output = "allow",
+  job_kill   = "allow",
+  job_list   = "allow",
   skill      = "allow",
   subagent   = "allow",
   ask        = "allow",
@@ -186,6 +189,7 @@ DEFS.bash = {
         command = { type = "string", description = "Shell command to execute" },
         workdir = { type = "string", description = "Working directory for the command" },
         timeout = { type = "number", description = "Seconds before the command is killed (default 120, max 3600)" },
+        run_in_background = { type = "boolean", description = "Run the command as a background job; returns a job id for job_output/job_kill/job_list" },
       },
       required = { "command" },
     },
@@ -367,6 +371,46 @@ DEFS.todo_write = {
       },
       required = { "todos" },
     },
+  },
+}
+
+DEFS.job_output = {
+  type = "function",
+  ["function"] = {
+    name = "job_output",
+    description = "Read a background job's new output and status. Use wait (seconds, max 60) to block until it finishes or the wait expires.",
+    parameters = {
+      type = "object",
+      properties = {
+        job_id = { type = "string", description = "Job id from bash run_in_background (e.g. job-1)" },
+        wait = { type = "number", description = "Seconds to wait for the job to finish (default 0, max 60)" },
+      },
+      required = { "job_id" },
+    },
+  },
+}
+
+DEFS.job_kill = {
+  type = "function",
+  ["function"] = {
+    name = "job_kill",
+    description = "Terminate a running background job.",
+    parameters = {
+      type = "object",
+      properties = {
+        job_id = { type = "string", description = "Job id to terminate" },
+      },
+      required = { "job_id" },
+    },
+  },
+}
+
+DEFS.job_list = {
+  type = "function",
+  ["function"] = {
+    name = "job_list",
+    description = "List the background jobs of this process with their status and command label.",
+    parameters = { type = "object", properties = {} },
   },
 }
 
@@ -666,6 +710,88 @@ local function _token_estimate(text)
   return math.floor(#text / 3.5)
 end
 
+-- === background jobs ===
+-- A job is a detached sh -c wrapper: its stdout/stderr go to a log file, and
+-- when the command ends the wrapper writes its exit code to a .exit file. The
+-- registry is in memory (jobs do not survive the process). with setsid the
+-- wrapper is its own process-group leader, so job_kill signals the whole group.
+local _jobs = {}
+local _job_seq = 0
+local _setsid_bin = nil
+
+function Tools._reset_jobs()
+  _jobs = {}
+  _job_seq = 0
+end
+
+local function _have_setsid()
+  if _setsid_bin == nil then
+    _setsid_bin = (os.execute("command -v setsid >/dev/null 2>&1") == 0)
+  end
+  return _setsid_bin
+end
+
+local function _job_label(command)
+  local first = (command:match("^[^\n]*") or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  if #first > 60 then first = first:sub(1, 60) .. "..." end
+  return first
+end
+
+local function _job_exit_code(job)
+  local f = io.open(job.exit_file, "r")
+  if not f then return nil end
+  local raw = f:read("*l")
+  f:close()
+  return raw and tonumber(raw:match("%d+")) or nil
+end
+
+local function _job_status(job)
+  local code = _job_exit_code(job)
+  if code ~= nil then return "exited " .. code end
+  if job.killed then return "killed" end
+  if os.execute("kill -0 " .. job.pid .. " 2>/dev/null") == 0 then return "running" end
+  return "killed"
+end
+
+-- Start `params.command` detached. Returns the normal result shape with a
+-- "started background job <id> (pid <pid>)" output.
+function Tools._job_start(cwd, params)
+  local command = params.command
+  local workdir = params.workdir or cwd
+  local dir = cwd .. "/.cluade/jobs"
+  os.execute("mkdir -p " .. _shell_escape(dir) .. " 2>/dev/null")
+  local gi = io.open(dir .. "/.gitignore", "r")
+  if gi then
+    gi:close()
+  else
+    local g = io.open(dir .. "/.gitignore", "w")
+    if g then g:write("*\n"); g:close() end
+  end
+  _job_seq = _job_seq + 1
+  local id = "job-" .. _job_seq
+  local log = dir .. "/" .. id .. ".log"
+  local exitf = dir .. "/" .. id .. ".exit"
+  -- The command runs in a subshell: an `exit N` in it must end only the
+  -- subshell, or the wrapper would die before recording the exit code.
+  local inner = "cd " .. _shell_escape(workdir) .. " || exit 1; (\n" .. command
+    .. "\n) > " .. _shell_escape(log) .. " 2>&1 < /dev/null; echo $? > " .. _shell_escape(exitf)
+  local launcher = (_have_setsid() and "setsid " or "") .. "sh -c " .. _shell_escape(inner)
+    .. " >/dev/null 2>&1 </dev/null & echo $!"
+  local f = io.popen(launcher)
+  local pid = f and f:read("*l") or nil
+  if f then f:close() end
+  pid = pid and pid:match("%d+") or nil
+  if not pid then
+    return ({ status = "error", error = "failed to start background job" }), 0
+  end
+  _jobs[id] = {
+    id = id, seq = _job_seq, pid = pid, command = command, label = _job_label(command),
+    log = log, exit_file = exitf, offset = 0, killed = false,
+  }
+  local text = "started background job " .. id .. " (pid " .. pid .. ")"
+  return ({ status = "ok", output = text }), _token_estimate(text)
+end
+
 function Tools.execute_read(cwd, params)
   local path = params.filePath
   if not path:match("^/") then path = cwd .. "/" .. path end
@@ -732,6 +858,9 @@ end
 function Tools.execute_bash(cwd, params)
   if not params.command then
     return ({ status = "error", error = "missing required param: command" }), 10
+  end
+  if params.run_in_background then
+    return Tools._job_start(cwd, params)
   end
   local command = params.command
   local workdir = params.workdir or cwd
@@ -1013,6 +1142,70 @@ function Tools.execute_set_title(cwd, params)
   return ({ status = "titled", title = t }), _token_estimate(t)
 end
 
+function Tools.execute_job_output(cwd, params)
+  local job = _jobs[(params and params.job_id) or ""]
+  if not job then
+    local msg = "unknown job: " .. tostring(params and params.job_id)
+    return ({ status = "error", error = msg }), _token_estimate(msg)
+  end
+  local wait = tonumber(params.wait) or 0
+  if wait < 0 then wait = 0 end
+  if wait > 60 then wait = 60 end
+  local waited = 0
+  while waited < wait and _job_status(job) == "running" do
+    os.execute("sleep 1")
+    waited = waited + 1
+  end
+  local chunk = ""
+  local lf = io.open(job.log, "r")
+  if lf then
+    lf:seek("set", job.offset)
+    chunk = lf:read("*a") or ""
+    lf:close()
+    job.offset = job.offset + #chunk
+  end
+  local status = _job_status(job)
+  local text = (#chunk > 0 and chunk or "(no new output)") .. "\n[status: " .. status .. "]"
+  return ({ status = "ok", output = text }), _token_estimate(text)
+end
+
+function Tools.execute_job_kill(cwd, params)
+  local job = _jobs[(params and params.job_id) or ""]
+  if not job then
+    local msg = "unknown job: " .. tostring(params and params.job_id)
+    return ({ status = "error", error = msg }), _token_estimate(msg)
+  end
+  local status = _job_status(job)
+  if status ~= "running" then
+    local text = "job " .. job.id .. " is not running (" .. status .. ")"
+    return ({ status = "ok", output = text }), _token_estimate(text)
+  end
+  local target = (_have_setsid() and "-" or "") .. job.pid
+  os.execute("kill -TERM " .. target .. " 2>/dev/null")
+  os.execute("sleep 1")
+  if _job_status(job) == "running" then
+    os.execute("kill -9 " .. target .. " 2>/dev/null")
+  end
+  job.killed = true
+  local text = "killed " .. job.id
+  return ({ status = "ok", output = text }), _token_estimate(text)
+end
+
+function Tools.execute_job_list(cwd, params)
+  local list = {}
+  for _, j in pairs(_jobs) do list[#list + 1] = j end
+  if #list == 0 then
+    return ({ status = "ok", output = "(no background jobs)" }), 5
+  end
+  table.sort(list, function(a, b) return a.seq < b.seq end)
+  local lines = {}
+  for _, j in ipairs(list) do
+    lines[#lines + 1] = j.id .. " [bash] " .. _job_status(j) .. " — " .. j.label
+  end
+  local text = table.concat(lines, "\n")
+  return ({ status = "ok", output = text }), _token_estimate(text)
+end
+
 local TODO_STATES = { pending = true, in_progress = true, completed = true }
 
 local function _todo_error(msg)
@@ -1077,6 +1270,9 @@ local EXECUTORS = {
   ask         = Tools.execute_ask,
   set_title   = Tools.execute_set_title,
   todo_write  = Tools.execute_todo_write,
+  job_output  = Tools.execute_job_output,
+  job_kill    = Tools.execute_job_kill,
+  job_list    = Tools.execute_job_list,
 }
 
 function Tools.get_definitions(names)

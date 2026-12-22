@@ -145,13 +145,15 @@ function Agent._tool_names(config)
   end
   local names = { "read", "write", "edit", "bash", "glob", "grep",
     "web_search", "web_fetch", "compact", "skill", "subagent", "ask", "set_title",
-    "todo_write" }
+    "todo_write", "job_output", "job_kill", "job_list" }
   -- `subagent`/`ask` need a human, so they're dropped in an unattended --subagent
-  -- run; `set_title`/`todo_write` write to a persisted session, so they're
-  -- dropped in any ephemeral run (--subagent or --no-session).
+  -- run; the job tools belong to this process's registry, absent in a child;
+  -- `set_title`/`todo_write` write to a persisted session, so they're dropped in
+  -- any ephemeral run (--subagent or --no-session).
   local out = {}
   for _, n in ipairs(names) do
-    local drop = ((n == "subagent" or n == "ask") and config.subagent)
+    local drop = ((n == "subagent" or n == "ask" or n == "job_output" or n == "job_kill"
+      or n == "job_list") and config.subagent)
       or ((n == "set_title" or n == "todo_write") and config.ephemeral)
     if not drop then out[#out + 1] = n end
   end

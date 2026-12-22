@@ -352,7 +352,7 @@ no matter how long the session runs, and survive compaction within a run.
 Three levels: `allow` (auto-execute), `ask` (prompt user `[y/N]`), `deny` (refuse with error).
 
 Effective defaults come from `DEFAULT_PERMISSIONS` in `tools.lua`:
-- `allow`: `read`, `write`, `edit`, `bash`, `glob`, `grep`, `web_search`, `web_fetch`, `compact`, `skill`, `subagent`, `ask`, `set_title`, `todo_write`
+- `allow`: `read`, `write`, `edit`, `bash`, `glob`, `grep`, `web_search`, `web_fetch`, `compact`, `skill`, `subagent`, `ask`, `set_title`, `todo_write`, `job_output`, `job_kill`, `job_list`
 - `ask`: none by default (set per-tool in `config.json`)
 
 A `permissions` block in `config.json` overrides these per-tool (applied in
@@ -472,14 +472,14 @@ wrap it in `extra_body` (that key does nothing).
 3. **Executors** — actual tool implementations.
 4. **Post-execute cap** — `Tools.execute` runs one guard over every executor's `output` except `read` (which has its own window caps). Above `Tools.SPILL_THRESHOLD` (8192 bytes) `Tools.cap_output` writes the full text to `<cwd>/.cluade/spill/<UTC stamp>.log` via `Tools.spill`, and the inline result keeps only head (4096) + a `[... N bytes omitted; full output saved to .cluade/spill/....log; read it with the read tool]` pointer + tail (1024). The spill directory drops its own `.gitignore` so spills never dirty `git status`; when the workspace is not writable the output is cut to head+tail with a `[... output truncated; workspace is not writable for a spill]` marker instead. Spilling also re-estimates the token count of the returned result.
 
-### 6.2 Tool Catalog (11 tools)
+### 6.2 Tool Catalog (14 tools)
 
 | Tool | Description | Required Params | Optional Params |
 |------|-------------|-----------------|-----------------|
 | `read` | Read file, return with line numbers | `filePath` | `offset`, `limit` |
 | `write` | Create/overwrite file | `filePath`, `content` | — |
 | `edit` | Exact string replacement in file | `filePath`, `oldString`, `newString` | `replaceAll` (bool) |
-| `bash` | Execute shell command | `command` | `workdir`, `timeout` (seconds) |
+| `bash` | Execute shell command | `command` | `workdir`, `timeout` (seconds), `run_in_background` (bool) |
 | `glob` | Find files by glob pattern | `pattern` | `path` |
 | `grep` | Search files with regex | `pattern` | `path`, `include` |
 | `web_search` | DuckDuckGo (lite endpoint) | `query` | — |
@@ -487,6 +487,9 @@ wrap it in `extra_body` (that key does nothing).
 | `compact` | Free context by summarizing conversation | `summary` | — |
 | `skill` | Load SKILL.md instructions for a skill | `name` | — |
 | `todo_write` | Replace the session task list (whole list) | `todos` | — |
+| `job_output` | Read a background job's new output and status | `job_id` | `wait` (seconds, max 60) |
+| `job_kill` | Terminate a running background job | `job_id` | — |
+| `job_list` | List this process's background jobs | — | — |
 
 ### 6.3 Executor Details
 
@@ -496,7 +499,7 @@ wrap it in `extra_body` (that key does nothing).
 
 **`edit`**: Reads file, finds `oldString` (plain match). If `replaceAll=true`, does `gsub` with pattern-escaped old string. Otherwise requires exactly one match. Overwrites file.
 
-**`bash`**: `cd <workdir> && <command>`, captures stdout+stderr, appends `[exit code: N]` on non-zero exit. `timeout` (seconds) bounds the command — default 120, clamped to 1–3600 — and is applied by wrapping the command in busybox `timeout N sh -c '<cmd>'`, since a blocking `io.popen` from Lua 5.1 has no other way out: without it a hung command wedges the whole agent. A command killed by that wrapper reports `[timed out after Ns]` instead of `[exit code: 124]`. On a host with no `timeout` binary the command runs unwrapped (unbounded) rather than failing. Output size is no longer bash's own business: like every tool but `read`, an oversized result goes through the shared spill (§6.1 item 4).
+**`bash`**: `cd <workdir> && <command>`, captures stdout+stderr, appends `[exit code: N]` on non-zero exit. `timeout` (seconds) bounds the command — default 120, clamped to 1–3600 — and is applied by wrapping the command in busybox `timeout N sh -c '<cmd>'`, since a blocking `io.popen` from Lua 5.1 has no other way out: without it a hung command wedges the whole agent. A command killed by that wrapper reports `[timed out after Ns]` instead of `[exit code: 124]`. On a host with no `timeout` binary the command runs unwrapped (unbounded) rather than failing. `run_in_background = true` starts the command as a detached job instead and returns `started background job <id> (pid <pid>)` immediately (§6.3 `job_output`); the `timeout` is not applied to a background job. Output size is no longer bash's own business: like every tool but `read`, an oversized result goes through the shared spill (§6.1 item 4).
 
 **`glob`**: A relative `pattern` resolves against `path` (default cwd); an absolute pattern is used as-is. Detects `**` for recursive mode — searches from the directory before the first wildcard with `find -name <trailing glob>` (matching at any depth); otherwise a depth-1 `find -maxdepth 1`. Results under `.git` are excluded (`find ... ! -path '*/.git/*'`). Capped at 200 results (`Tools.SEARCH_LIMIT`); when the cap is hit the list ends with `(truncated at 200 results; refine the pattern or path)` so a cut list is never mistaken for a short one.
 
@@ -511,6 +514,14 @@ wrap it in `extra_body` (that key does nothing).
 **`skill`**: Scans `~/.cluade/skills/` and `./.cluade/skills/` for `SKILL.md` files. Parses YAML frontmatter (name, description) via Lua patterns. Returns the full skill body for injection into the conversation.
 
 **`todo_write`**: Whole-list replacement for the session's task list — there are no ids, every call passes the complete array (an empty `todos: []` clears it). Each item is `{ content, status }` with `status` one of `pending`/`in_progress`/`completed`; at most one item may be `in_progress` and duplicate `content` is rejected, as are missing content or an unknown status (`invalid arguments: ...`). On success it returns status `todos` with the normalized list on `result.todos` (which the run loop assigns to `session.todos`, §4.4) and the text `Updated todo list: P pending, I in progress, C completed.` followed by one `- [status] content` line per item. Excluded from ephemeral runs (`--subagent`/`--no-session`) like `set_title`, since it writes to a persisted session.
+
+**`job_output`**: Reads the *new* output of a background job started with `bash run_in_background` and reports its state. Each job is a detached wrapper shell — `setsid sh -c '…'` when `setsid` exists, so the wrapper is its own process-group leader — whose stdout and stderr both land in `<cwd>/.cluade/jobs/<id>.log` and whose exit code the wrapper writes to `<id>.exit` when the command ends (the command runs in a subshell, so its own `exit N` only ends the subshell). The wrapper's `$!` is the job pid, and the jobs directory drops its own `.gitignore` (`*`), so the logs never dirty `git status`. A call returns only what was written since the previous read (tracked per job by a byte offset), plus `[status: running]`, `[status: exited N]` or `[status: killed]`; when nothing new arrived the text starts with `(no new output)`. `wait` (seconds, default 0, clamped to 0–60) polls once a second until the job leaves `running` or the wait expires, so a short command can be collected in one call.
+
+**`job_kill`**: Terminates a running job: `SIGTERM` to the process group (`kill -TERM -<pid>`, or the bare pid when `setsid` is unavailable), a one-second grace period, then `SIGKILL` if it is still alive. Returns `killed <id>`, or `job <id> is not running (<status>)` for a job that already finished — killing twice is a harmless no-op. An unknown id is an error (`unknown job: <id>`).
+
+**`job_list`**: One line per job, oldest first: `<id> [bash] <status> — <label>`, where the label is the command's first line trimmed to 60 chars. An empty registry prints `(no background jobs)`.
+
+The job registry lives in memory in `tools.lua` (`Tools._reset_jobs()` clears it; `Tools._job_start` starts one), so it is per-process: the three job tools are dropped from a `--subagent` run's toolset, whose registry would be empty (§4.8).
 
 ### 6.4 Token Estimation
 
@@ -676,3 +687,4 @@ To add a **new skill**:
 6. **No multi-modal** — text-only; no image/file upload.
 7. **Session-only history** — arrow-key history is not persisted across sessions.
 8. **ASCII cursor positioning** — byte-based, not Unicode-aware; acceptable for CLI environment.
+9. **Background jobs are per-process** — the registry lives in memory (§6.3), so a job started in one cluade run is invisible to the next one and does not survive cluade exiting: `job_output`/`job_kill`/`job_list` only see jobs of the current process, while the log files under `.cluade/jobs/` remain on disk. Without `setsid` (busybox may lack it) the wrapper is not a process-group leader, so `job_kill` signals only the wrapper shell and the command it spawned can outlive it — the kill is best-effort, and grandchildren may need a manual `kill`.
