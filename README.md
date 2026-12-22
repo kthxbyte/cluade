@@ -481,7 +481,7 @@ Merge order: hardcoded defaults → `~/.cluade/config.json` → `./.cluade/confi
 | Dependency | Required For | Notes |
 |------------|-------------|-------|
 | **Lua** 5.1 | Everything | Core runtime |
-| **curl** | provider.lua | HTTP transport to LLM API |
+| **curl** | provider.lua, web_search, web_fetch | HTTP transport to LLM API and the web tools |
 | **vendor/json.lua** | All JSON operations | Bundled, MIT-licensed, no C deps |
 
 No Python, no Node.js, no LuaSocket, no systemd — intentionally minimal.

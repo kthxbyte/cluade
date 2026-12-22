@@ -345,6 +345,47 @@ local function _run(cmd)
   return output, ok[3]  -- exit code
 end
 
+-- Percent-encode a query value for a URL (spaces become +, as the DuckDuckGo
+-- HTML form submits them).
+local function _url_encode(s)
+  return (tostring(s):gsub("[^%w%-%._~]", function(ch)
+    if ch == " " then return "+" end
+    return string.format("%%%02X", ch:byte())
+  end))
+end
+
+-- HTTP GET via curl -- the same transport provider.lua uses, so the web tools
+-- need no LuaSocket/luasec. Returns the body of a 2xx response, else nil, err.
+-- Bounded by `timeout` seconds. A seam: tests stub Tools._http_get.
+local function _http_get(url, timeout)
+  local errf = os.tmpname()
+  -- Trailing status code, then curl's exit status via a marker: Lua 5.1's
+  -- popen:close() does not surface the child's exit code.
+  local cmd = "curl -sS --http1.1 --max-time " .. tostring(timeout or 15)
+    .. " -A " .. _shell_escape(CHROME_UA)
+    .. " -w '\\n%{http_code}' " .. _shell_escape(url)
+    .. " 2>" .. _shell_escape(errf)
+    .. "; printf '\\n__CURL_EXIT__%s' \"$?\""
+  local f = io.popen(cmd)
+  local output = f and f:read("*a") or ""
+  if f then f:close() end
+  local curl_err = (_read_file(errf) or ""):gsub("%s+$", "")
+  os.remove(errf)
+  local curl_exit = output:match("__CURL_EXIT__(%d+)%s*$")
+  output = output:gsub("\n?__CURL_EXIT__%d+%s*$", "")
+  local detail = "curl exit " .. tostring(curl_exit)
+  if curl_err ~= "" then detail = detail .. ": " .. curl_err end
+  if curl_exit ~= "0" then return nil, detail end
+  local code = output:match("\n(%d+)%s*$")
+  local body = output:gsub("\n%d+%s*$", "")
+  if not code then return nil, "no HTTP status (" .. detail .. ")" end
+  if tonumber(code) < 200 or tonumber(code) >= 300 then
+    return nil, "HTTP " .. code
+  end
+  return body
+end
+Tools._http_get = _http_get
+
 -- Output beyond this many bytes is spilled to a file and the tool result keeps
 -- only the head and tail, so a verbose command cannot flood the context.
 local BASH_SPILL_THRESHOLD = 8192
@@ -529,23 +570,11 @@ function Tools.execute_grep(cwd, params)
 end
 
 function Tools.execute_web_search(cwd, params)
-  local query = params.query:gsub("%s+", "+")
-  local url = "https://html.duckduckgo.com/html/?q=" .. query
-  local http = require("socket.http")
-  local https = require("ssl.https")
-  local ltn12 = require("ltn12")
-  local resp = {}
-  local ok, code = https.request({
-    url = url,
-    sink = ltn12.sink.table(resp),
-    timeout = 15,
-    protocol = "tlsv1_2",
-    headers = { ["User-Agent"] = CHROME_UA },
-  })
-  if not ok then
-    return ({ status = "error", error = "search failed: " .. tostring(code) }), _token_estimate("search failed")
+  local url = "https://html.duckduckgo.com/html/?q=" .. _url_encode(params.query)
+  local html, err = Tools._http_get(url, 15)
+  if not html then
+    return ({ status = "error", error = "search failed: " .. tostring(err) }), _token_estimate("search failed")
   end
-  local html = table.concat(resp)
   local results = {}
   for title, snippet, link in html:gmatch('result__a[^>]*>([^<]+).-result__snippet">([^<]+).-href="([^"]+)"') do
     results[#results + 1] = title .. "\n  " .. snippet:gsub("<.->", "") .. "\n  " .. link .. "\n"
@@ -558,33 +587,10 @@ function Tools.execute_web_search(cwd, params)
 end
 
 function Tools.execute_web_fetch(cwd, params)
-  local url = params.url
-  local http = require("socket.http")
-  local https = require("ssl.https")
-  local ltn12 = require("ltn12")
-  local resp = {}
-  local is_tls = url:sub(1, 8) == "https://"
-  local ok, code
-  if is_tls then
-    ok, code = https.request({
-      url = url,
-      sink = ltn12.sink.table(resp),
-      timeout = 15,
-      protocol = "tlsv1_2",
-      headers = { ["User-Agent"] = CHROME_UA },
-    })
-  else
-    ok, code = http.request({
-      url = url,
-      sink = ltn12.sink.table(resp),
-      timeout = 15,
-      headers = { ["User-Agent"] = CHROME_UA },
-    })
+  local content, err = Tools._http_get(params.url, 15)
+  if not content then
+    return ({ status = "error", error = "fetch failed: " .. tostring(err) }), _token_estimate("fetch failed")
   end
-  if not ok then
-    return ({ status = "error", error = "fetch failed: " .. tostring(code) }), _token_estimate("fetch failed")
-  end
-  local content = table.concat(resp)
   local max_len = 32000
   if #content > max_len then
     content = content:sub(1, max_len) .. "\n[... truncated at " .. max_len .. " bytes]"
