@@ -51,12 +51,43 @@ function HttpProvider._sleep(seconds)
   end
 end
 
+local function _sanitize_part(part)
+  if type(part) ~= "table" or part.cluade_attachment == nil then return part end
+  local copy = {}
+  for k, v in pairs(part) do
+    if k ~= "cluade_attachment" then
+      if type(v) == "table" then
+        local nested = {}
+        for nk, nv in pairs(v) do nested[nk] = nv end
+        copy[k] = nested
+      else
+        copy[k] = v
+      end
+    end
+  end
+  return copy
+end
+
+function HttpProvider._sanitize_messages(messages)
+  local out = {}
+  for i, m in ipairs(messages) do
+    if type(m) == "table" and type(m.content) == "table" then
+      local copy = {}
+      for k, v in pairs(m) do copy[k] = v end
+      local content = {}
+      for j, part in ipairs(m.content) do content[j] = _sanitize_part(part) end
+      copy.content = content
+      out[i] = copy
+    else
+      out[i] = m
+    end
+  end
+  return out
+end
+
 function HttpProvider:chat(messages, tools, options)
   options = options or {}
-  local body = {
-    model = self._config.model,
-    messages = messages,
-  }
+  local body = { model = self._config.model }
   if tools and #tools > 0 then
     body.tools = tools
     body.tool_choice = "auto"
@@ -70,6 +101,7 @@ function HttpProvider:chat(messages, tools, options)
   end
   if options.temperature then body.temperature = options.temperature end
   if options.max_tokens then body.max_tokens = options.max_tokens end
+  body.messages = HttpProvider._sanitize_messages(messages)
 
   local body_str = json.encode(body)
 

@@ -1,5 +1,6 @@
 local json = require("vendor.json")
 local Store = require("store")
+local Attachments = require("attachments")
 
 -- Browser-like request headers for the web tools. Many sites (and naive bot
 -- checkers) reject a bare curl: an Edge UA plus the Accept / Sec-CH-UA /
@@ -94,6 +95,7 @@ Tools._scan_skills = _scan_skills
 
 local DEFAULT_PERMISSIONS = {
   read       = "allow",
+  view_image = "allow",
   write      = "allow",
   edit       = "allow",
   bash       = "allow",
@@ -150,6 +152,21 @@ DEFS.read = {
         limit = { type = "number", description = "Maximum lines to return (default 500, max 2000)" },
       },
       required = { "filePath" },
+    },
+  },
+}
+
+DEFS.view_image = {
+  type = "function",
+  ["function"] = {
+    name = "view_image",
+    description = "Load a local image file (PNG, JPEG, GIF or WebP) so you can see it on the next turn. Use this to inspect screenshots, diagrams or photos. The path must stay within the working directory.",
+    parameters = {
+      type = "object",
+      properties = {
+        path = { type = "string", description = "Path to the image file, absolute or relative to the working directory" },
+      },
+      required = { "path" },
     },
   },
 }
@@ -890,6 +907,37 @@ function Tools._job_start(cwd, params)
   return ({ status = "ok", output = text }), _token_estimate(text)
 end
 
+local function _within_cwd(cwd_canon, path_canon)
+  if cwd_canon == "/" then
+    return type(path_canon) == "string" and path_canon:sub(1, 1) == "/"
+  end
+  return path_canon == cwd_canon
+    or path_canon:sub(1, #cwd_canon + 1) == cwd_canon .. "/"
+end
+
+function Tools.execute_view_image(cwd, params)
+  local raw = params and params.path
+  if type(raw) ~= "string" or raw == "" then
+    return ({ status = "error", error = "missing required param: path" }), 0
+  end
+  local resolved = Attachments.resolve_path(raw, cwd)
+  if not resolved then
+    return ({ status = "error", error = "invalid path: " .. raw }), 0
+  end
+  local cwd_canon = Attachments._canonical(cwd)
+  local path_canon = Attachments._canonical(resolved)
+  if not _within_cwd(cwd_canon, path_canon) then
+    return ({ status = "error", error = "path escapes the current working directory: " .. raw }), 0
+  end
+  local attachment, err = Attachments.load_image(raw, cwd, raw)
+  if not attachment then
+    return ({ status = "error", error = "cannot attach image: " .. tostring(err) }), 0
+  end
+  local text = "attached image " .. attachment.notice
+  return ({ status = "ok", output = text, attachments = { attachment.parts[1] } }),
+    math.floor(#text / 3.5)
+end
+
 function Tools.execute_read(cwd, params)
   local path = _abs_path(cwd, params.filePath)
   local offset = tonumber(params.offset) or 1
@@ -1399,6 +1447,7 @@ end
 
 local EXECUTORS = {
   read        = Tools.execute_read,
+  view_image  = Tools.execute_view_image,
   write       = Tools.execute_write,
   edit        = Tools.execute_edit,
   bash        = Tools.execute_bash,
