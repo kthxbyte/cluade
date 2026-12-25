@@ -4,6 +4,7 @@
 
 local Store = require("store")
 local c = require("colors")
+local Capabilities = require("capabilities")
 -- agent.lua never requires commands.lua, so this is not a cycle.
 local Agent = require("agent")
 
@@ -15,7 +16,7 @@ function Commands.handle(line, ctx)
   local config, sessions_dir, session = ctx.config, ctx.sessions_dir, ctx.session
 
   if line == "/help" then
-    out(c.dim("Commands: /help /exit /sessions /resume <id> /new /name <title> /model <name> /todos /plan /goal /compact /search <query>"))
+    out(c.dim("Commands: /help /exit /sessions /resume <id> /new /name <title> /model <name> /todos /plan /goal /compact /search <query>, or @file <question>"))
     return "continue"
   elseif line == "/exit" then
     out(c.cyan("Exiting..."))
@@ -44,6 +45,10 @@ function Commands.handle(line, ctx)
       session.todos = loaded.todos
       session.goal = loaded.goal
       Store.resolve_model(session, config, nil)
+      Capabilities.with_known_info(config)
+      for _, warning in ipairs(loaded.attachment_warnings or {}) do
+        out(c.yellow("[cluade] " .. warning))
+      end
       out(c.cyan("Resumed session " .. id))
     end
     return "continue"
@@ -73,6 +78,7 @@ function Commands.handle(line, ctx)
     if changed and #(session.messages or {}) > 0 and not config.ephemeral then
       Store.save_session(sessions_dir, session.id, session)
     end
+    Capabilities.with_known_info(config)
     out(c.cyan("Model set to: " .. model))
     return "continue"
   elseif line == "/todos" then

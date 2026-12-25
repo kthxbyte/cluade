@@ -42,6 +42,8 @@ local hostprobe = require("hostprobe")
 local c = require("colors")
 local lineedit = require("lineedit")
 local Commands = require("commands")
+local attachments = require("attachments")
+local capabilities = require("capabilities")
 
 local function print_help()
   print([[
@@ -64,10 +66,12 @@ Options:
   --plan                   Read-only toolset (no write/edit/bash), main agent or subagent
   --quiet                  Only the final answer to stdout; progress to stderr
   --no-session             Do not persist a session
+  @path                    Attach a file to the prompt (images, UTF-8 text, PDF)
   -h, --help               Show this help
 
 Examples:
   cluade "write a hello world script"
+  cluade "@diagram.png explain this"
   cluade -c
   cluade --base-url http://localhost:11434/v1 -m llama3 "explain this code"
   cluade --init
@@ -238,6 +242,16 @@ do
   end
 end
 
+local function print_attachment_warnings(sess)
+  for _, warning in ipairs((sess and sess.attachment_warnings) or {}) do
+    local msg = c.yellow("[cluade] " .. warning)
+    if config.quiet then io.stderr:write(msg .. "\n") else print(msg) end
+  end
+end
+print_attachment_warnings(session)
+
+capabilities.with_known_info(config)
+
 local agent = Agent:init(config, args.cwd)
 
 if args.yes then
@@ -246,15 +260,25 @@ if args.yes then
 end
 
 if args.prompt then
-  agent:run(session, args.prompt)
-  if not config.ephemeral then Store.set_last_session_id(home, session.id) end
-  -- In quiet mode, stdout must carry only the subagent's answer -- no summary.
-  if not config.quiet then
-    print(c.dim("-- " .. Agent.format_status({
-      model = config.model, context_tokens = session.context_tokens,
-      context_limit = config.context_limit, completion_tokens = session.completion_tokens,
-      cache_hit = session.cache_hit_tokens, cache_miss = session.cache_miss_tokens,
-    })))
+  local prep, perr = attachments.prepare_input(args.prompt, args.cwd, config.vision == true)
+  if not prep then
+    local msg = "[cluade] cannot attach: " .. tostring(perr)
+    if config.quiet then io.stderr:write(msg .. "\n") else print(c.red(msg)) end
+    os.exit(1)
+  else
+    for _, notice in ipairs(prep.notices) do
+      local msg = "[cluade] attached " .. notice
+      if config.quiet then io.stderr:write(msg .. "\n") else print(c.dim(msg)) end
+    end
+    agent:run(session, prep.question, prep.attachment_parts)
+    if not config.ephemeral then Store.set_last_session_id(home, session.id) end
+    if not config.quiet then
+      print(c.dim("-- " .. Agent.format_status({
+        model = config.model, context_tokens = session.context_tokens,
+        context_limit = config.context_limit, completion_tokens = session.completion_tokens,
+        cache_hit = session.cache_hit_tokens, cache_miss = session.cache_miss_tokens,
+      })))
+    end
   end
 else
   print(c.cyan("cluade session " .. session.id .. " -- " .. (config.model or "?")))
@@ -288,16 +312,24 @@ else
           })
           if status == "exit" then return end
         else
-          local t0 = os.time()
-          agent:run(session, line)
-          if not config.ephemeral then Store.set_last_session_id(home, session.id) end
-          local elapsed = os.time() - t0
-          print(c.dim("-- " .. Agent.format_status({
-            model = config.model, context_tokens = session.context_tokens,
-            context_limit = config.context_limit, completion_tokens = session.completion_tokens,
-            cache_hit = session.cache_hit_tokens, cache_miss = session.cache_miss_tokens,
-            elapsed = elapsed,
-          })))
+          local prep, perr = attachments.prepare_input(line, args.cwd, config.vision == true)
+          if not prep then
+            print(c.red("[cluade] cannot attach: " .. tostring(perr)))
+          else
+            for _, notice in ipairs(prep.notices) do
+              print(c.dim("[cluade] attached " .. notice))
+            end
+            local t0 = os.time()
+            agent:run(session, prep.question, prep.attachment_parts)
+            if not config.ephemeral then Store.set_last_session_id(home, session.id) end
+            local elapsed = os.time() - t0
+            print(c.dim("-- " .. Agent.format_status({
+              model = config.model, context_tokens = session.context_tokens,
+              context_limit = config.context_limit, completion_tokens = session.completion_tokens,
+              cache_hit = session.cache_hit_tokens, cache_miss = session.cache_miss_tokens,
+              elapsed = elapsed,
+            })))
+          end
         end
       end
     end

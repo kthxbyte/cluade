@@ -59,15 +59,15 @@ machinery that needs a heavier runtime.
 | LSP diagnostics | ❌ | ✅ | ⚠️ via IDE |
 | Plan mode | ✅ `--plan` / `/plan` (read-only toolset) | ✅ | ✅ |
 | Custom slash commands | ❌ (built-ins only) | ✅ | ✅ |
-| Image / multimodal input | ❌ text-only | ⚠️ | ✅ |
+| Image / multimodal input | ✅ `@path` attachments + `view_image` (vision models) | ⚠️ | ✅ |
 
 **Where cluade wins:** it runs where the others structurally can't — busybox, MIPS, a
 Pi with no Node and little disk. It is genuinely model-agnostic (a remote provider *or*
 a local model on the LAN).
 
 **What you give up:** the heavyweight agent machinery — MCP, subagents, hooks, LSP,
-IDE/desktop/web surfaces, auto-memory, multimodal. Those need a richer runtime than the
-target hardware has, which is exactly why cluade omits them.
+IDE/desktop/web surfaces, auto-memory. Those need a richer runtime than the target
+hardware has, which is exactly why cluade omits them.
 
 > **In one line:** not a replacement for Claude Code or opencode on a dev laptop — but on
 > hardware where neither can even start, cluade gives you a real, safe, session-aware
@@ -82,6 +82,9 @@ target hardware has, which is exactly why cluade omits them.
 ├── cluade.lua       # Entry point, CLI parsing, REPL loop
 ├── commands.lua     # REPL slash commands (`Commands.handle`), testable without a terminal
 ├── agent.lua        # Agent loop: LLM interaction, tool orchestration
+├── attachments.lua  # @path attachment loading/encoding and prompt parsing
+├── capabilities.lua # /v1/models probe for vision and context-window support
+├── content.lua      # Content-part helpers (text vs image_url parts)
 ├── loopdetect.lua   # Loop detection (warn-then-stop) for the agent loop
 ├── dangercheck.lua  # Detects catastrophic bash commands (smart permission gate)
 ├── hostprobe.lua    # Probes the host (OS, arch, shell, python) to fit the system prompt
@@ -139,8 +142,12 @@ Options:
   --plan                   Read-only toolset (no write/edit/bash), main agent or subagent
   --quiet                  Only the final answer to stdout; progress to stderr
   --no-session             Do not persist a session
+  @path                    Attach a file to the prompt (images, UTF-8 text, PDF)
   -h, --help               Show help
 ```
+
+Leading `@path` tokens attach files to a one-shot or REPL prompt (§3.7), e.g.
+`cluade "@diagram.png explain this"`.
 
 ### 3.3 Main Flow
 
@@ -148,12 +155,12 @@ Options:
 2. Load merged config via `Store.load_config(cwd)`. CLI overrides (`--model`, `--base-url`, `--api-key`) take precedence.
 3. If `--init`: write default config to `~/.cluade/config.json` and exit.
 4. If `--list-sessions`: print sessions from `~/.cluade/sessions/` and exit.
-5. Determine session: `--continue`, `--resume ID`, or new session.
+5. Determine session: `--continue`, `--resume ID`, or new session. Any image rehydration warnings are printed (to stderr in `--quiet` mode).
 6. Update `last_session` pointer.
-7. Create `Agent` with merged config and cwd.
+7. Probe endpoint capabilities when `vision`/`context_limit` are not explicitly configured (§3.7), then create `Agent` with merged config and cwd.
 8. If `--yes`: set permissions for `bash`, `write` to `"allow"`.
-9. If a prompt was given: run agent once and exit.
-10. Otherwise: enter interactive REPL with line editing (arrow-key history, bracketed paste, inline cursor movement).
+9. If a prompt was given: parse leading `@path` attachments, pass their content parts to `agent:run`, print attachment notices, and exit.
+10. Otherwise: enter interactive REPL with line editing (arrow-key history, bracketed paste, inline cursor movement); non-command lines go through the same `@path` parsing.
 
 The unattended presets are applied right after the config merge: `--subagent` implies
 `--quiet` + `--no-session`, `--plan` sets `config.plan` (read-only toolset, §4.8), and
@@ -172,6 +179,7 @@ The REPL uses `lineedit.lua` for raw-terminal input:
 - **`/goal [text|clear]`** sets, shows (`Goal: …` / `No goal set.`) or clears `session.goal`, which the augmentations show back to the model (§4.4). Like `/name`, it saves right away when the session has messages (nothing is written in an ephemeral run); `/new` drops the goal and `/resume` restores the stored one.
 - **`/compact`** asks the running agent to call the `compact` tool right now, reusing the model-driven summarizer instead of duplicating it in the REPL, then saves the session (nothing is written in an ephemeral run).
 - **`/search <query>`** prints the saved sessions whose text matches `query` (case-insensitive, literal, ASCII-only case folding), one per line as `<id>  <title>  [<role>]  <snippet>` (§7.2 `Store.search_sessions`), or `No sessions match: <query>`. It searches the stored session files, so only sessions already saved (every `agent:run()` saves) are matched.
+- **`/resume`** prints any image rehydration warnings for the loaded session (e.g. a referenced image was removed or changed) and re-probes endpoint capabilities for the restored session's model; **`/model`** re-probes endpoint capabilities for the new model (§3.7). `/help` notes that leading `@file` tokens attach files to a prompt.
 
 ### 3.5 Status Bar
 
@@ -193,6 +201,51 @@ Tools report execution with green labels:
 [using skill: brainstorming...]
 [using tool: compact...]
 ```
+
+### 3.7 Attachments and Multimodal Input
+
+A prompt may begin with one or more `@path` tokens (whitespace-separated, or
+quoted as `@"my file.png"` / `@'my file.png'` with backslash escapes). They are
+resolved relative to cwd (with `~` expansion), loaded, and removed from the
+question; whatever follows is the question, or a default such as
+`Describe the attached image.` when nothing is left.
+
+If a one-shot prompt's attachment cannot be prepared, cluade reports
+`[cluade] cannot attach: <reason>` (stderr in `--quiet` mode) and exits non-zero
+without starting a run or creating a session; in the REPL it prints the error and
+keeps the session open.
+
+- **Images** — PNG, JPEG, GIF and WebP are detected by file signature, limited
+  to 20 MB, base64-encoded, and sent as OpenAI-style `image_url` content parts
+  (`data:<mime>;base64,...`).
+- **Text and PDF** — UTF-8 text files and PDFs are attached as text content
+  parts under a `[attached document: <name>]` header. PDFs require
+  `pdftotext` (poppler-utils) and a 30 s timeout. Both are capped at 40,000
+  characters with a `... [truncated at 40000 characters]` marker. Binary files
+  without a recognized image/PDF signature are rejected.
+- **Vision gate** — image attachments are refused when the profile does not
+  report image input support, with a message suggesting `vision = true`. The
+  `vision` config value is auto-detected from the endpoint's `/v1/models` entry
+  (image/vision modalities or capability flags) unless explicitly set in
+  config; an explicit `true` or `false` wins. The same probe fills
+  `context_limit` from `context_length` / `max_context_length` / `n_ctx` when
+  it is omitted; when the probe yields nothing the fallback is 200000, and an
+  explicit config value (including `"context_limit": 200000`) always wins.
+  `/model` re-runs the probe for the newly selected model, and `/resume`
+  re-probes after restoring a session's recorded model.
+- **Viewing images with a tool** — when `vision` is enabled, `view_image` is
+  included in the normal, plan and subagent toolsets (`--subagent` included,
+  subject to its normal tool gating). It takes a path confined to the current
+  working directory (canonical paths outside cwd are rejected) and queues the
+  image so the model sees it on the next turn.
+- **Sessions** — persisted image parts store only a `cluade_attachment`
+  reference (`path`, `mime`, `size`, `mtime`) with the data URL blanked. On
+  `--continue`, `--resume`, or `/resume`, each reference is rehydrated if the
+  file still matches (signature, mime, size and mtime). A missing, changed,
+  oversized or unreadable image becomes a text placeholder
+  `[image unavailable: <path> (<reason>)]` in the history and a
+  `[cluade] image unavailable: ...` warning printed to stderr in `--quiet` mode
+  (stdout otherwise).
 
 ---
 
@@ -265,7 +318,7 @@ hooks/MCP/LSP — nothing cluade can consume). Skills are inspected with the sam
 as **limited** (all four skills shell out to Python) while `claude-api` is
 **compatible**.
 
-### 4.4 Agent:run(session, input)
+### 4.4 Agent:run(session, input, attachment_parts)
 
 Before the first step, the agent reads project instructions (see §4.6) and lists
 discovered skills (§4.3) into the system prompt. The same per-turn augmentations
@@ -274,6 +327,12 @@ discovered skills (§4.3) into the system prompt. The same per-turn augmentation
 non-empty) as `Current todo list (update it with todo_write, ...)` followed by
 one `[status] content` line per item — so after a compaction or a resume the
 model still knows the plan.
+
+When `attachment_parts` is given, the user message for this run is stored as a
+content-part array: the prompt text plus the attachment parts (images as
+`image_url`, documents as text). Tool calls that return images (`view_image`)
+have their parts injected as one user-role message after the tool-call batch,
+so the model sees the image on the next step.
 
 **Runtime-context reminder.** `Agent._runtime_body(cwd, model)` snapshots the cheap
 current facts — `Working directory: <abs path>`, `Date: YYYY-MM-DD`, `Time: HH:MM`
@@ -386,7 +445,7 @@ no matter how long the session runs, and survive compaction within a run. In pla
 Three levels: `allow` (auto-execute), `ask` (prompt user `[y/N]`), `deny` (refuse with error).
 
 Effective defaults come from `DEFAULT_PERMISSIONS` in `tools.lua`:
-- `allow`: `read`, `write`, `edit`, `bash`, `glob`, `grep`, `web_search`, `web_fetch`, `compact`, `skill`, `subagent`, `ask`, `set_title`, `todo_write`, `job_output`, `job_kill`, `job_list`, `session_search`
+- `allow`: `read`, `write`, `edit`, `bash`, `glob`, `grep`, `web_search`, `web_fetch`, `compact`, `skill`, `subagent`, `ask`, `set_title`, `todo_write`, `job_output`, `job_kill`, `job_list`, `session_search`, `view_image` (only present when `vision` is enabled)
 - `ask`: none by default (set per-tool in `config.json`)
 
 A `permissions` block in `config.json` overrides these per-tool (applied in
@@ -436,8 +495,8 @@ parent's). Parallelism, when wanted, is delegated to the shell
 explicit, operator-controlled knob — fitting for a constrained device.
 
 **Modes** (after opencode's plan/build):
-- `build` (default) — full toolset; can create/edit/delete files unattended.
-- `plan` — read-only toolset (`read`/`grep`/`glob`/`web_*`/`compact`/`session_search`/`skill`); for research/review.
+- `build` (default) — full toolset; can create/edit/delete files unattended (plus `view_image` when `vision` is enabled).
+- `plan` — read-only toolset (`read`/`grep`/`glob`/`web_*`/`compact`/`session_search`/`skill`, plus `view_image` when `vision` is enabled); for research/review.
 
 **Plan mode is not subagent-only.** `Agent._tool_names(config)` gates the
 read-only set on `config.plan` alone, so `--plan` on the command line (or the
@@ -510,16 +569,19 @@ wrap it in `extra_body` (that key does nothing).
 3. **Executors** — actual tool implementations.
 4. **Post-execute cap** — `Tools.execute` runs one guard over every executor's `output` except `read` (which has its own window caps). Above `Tools.SPILL_THRESHOLD` (8192 bytes) `Tools.cap_output` writes the full text to `<cwd>/.cluade/spill/<UTC stamp>.log` via `Tools.spill`, and the inline result keeps only head (4096) + a `[... N bytes omitted; full output saved to .cluade/spill/....log; read it with the read tool]` pointer + tail (1024). The spill directory drops its own `.gitignore` so spills never dirty `git status`; when the workspace is not writable the output is cut to head+tail with a `[... output truncated; workspace is not writable for a spill]` marker instead. Spilling also re-estimates the token count of the returned result.
 
-### 6.2 Tool Catalog (18 tools)
+### 6.2 Tool Catalog (19 tools)
 
 The plan-mode toolset is `read`, `grep`, `glob`, `web_search`, `web_fetch`, `compact`,
-`session_search` and `skill` (§4.8). A `--subagent` run drops `subagent`, `ask` and the three job tools,
-and an ephemeral run (`--subagent`/`--no-session`) also drops `set_title` and `todo_write`
-(`Agent._tool_names`).
+`session_search` and `skill` (§4.8), plus `view_image` when `vision` is enabled. A
+`--subagent` run drops `subagent`, `ask` and the three job tools, and an ephemeral
+run (`--subagent`/`--no-session`) also drops `set_title` and `todo_write`
+(`Agent._tool_names`). `view_image` is present in the normal, plan and subagent
+toolsets only when `vision` is enabled.
 
 | Tool | Description | Required Params | Optional Params |
 |------|-------------|-----------------|-----------------|
 | `read` | Read file, return with line numbers | `filePath` | `offset`, `limit` |
+| `view_image` | Load a local image for the model to see (vision-enabled profiles; cwd-confined) | `path` | — |
 | `write` | Create/overwrite file | `filePath`, `content` | — |
 | `edit` | Exact string replacement in file | `filePath`, `oldString`, `newString` | `replaceAll` (bool) |
 | `bash` | Execute shell command | `command` | `workdir`, `timeout` (seconds), `run_in_background` (bool) |
@@ -539,6 +601,12 @@ and an ephemeral run (`--subagent`/`--no-session`) also drops `set_title` and `t
 | `session_search` | Search prior sessions for a text match | `query` | — |
 
 ### 6.3 Executor Details
+
+**`view_image`**: Loads a local PNG, JPEG, GIF or WebP image (same 20 MB limit as
+`@path` attachments) and returns it as an `image_url` attachment for the next model
+turn. The resolved path is canonicalized and must stay inside the current working
+directory; paths escaping cwd are rejected. The tool is only exposed when `vision`
+is enabled.
 
 **`read`**: Streams the file line by line and returns a window of it, each line prefixed with `N: ` (line numbers for precise `edit` targets). `offset` (1-based, default 1) picks the first line; `limit` defaults to 500 and is clamped to 2000. The window also stops early at 32 KB, and any line longer than 2000 chars is cut and marked `... (line truncated to 2000 chars)`, so a minified bundle or a huge log cannot flood the context. A footer reports the range and how to continue: `(Showing lines 1-500 of 2000. Use offset=501 to continue.)`, `(Output capped. Showing lines 1-63. Use offset=64 to continue.)` when the byte cap stops it, or `(End of file - total 2000 lines)` at the end (an empty file yields `(End of file - total 0 lines)`). An `offset` past EOF is an error naming the offset and the line count.
 
@@ -602,6 +670,9 @@ Merge order: hardcoded defaults → `~/.cluade/config.json` → `./.cluade/confi
 - `list_sessions()` parses `ls -t *.json` for summary views; each row also carries `path`, the file the row came from.
 - `search_sessions(sessions_dir, query, limit)` returns `{ id, title, role, snippet }` per matching session — the first matching `user`/`assistant` message, or the title with role `title`, newest first, at most `limit` (default 5) entries. The match is a case-insensitive literal substring, where case folding is ASCII-only (Lua 5.1 `lower()`), so non-ASCII letters only match byte-for-byte (a cheap prefilter on the raw JSON bytes, which checks both the query and its JSON-escaped form so quotes, backslashes and control chars still match, skips files that cannot match before decoding). An empty query returns nothing. It backs both the `session_search` tool (§6.3) and the REPL's `/search` (§3.4).
 - `last_session` pointer at `~/.cluade/last_session`.
+- Image content parts are persisted as `cluade_attachment` references and rehydrated on
+  load; unavailable images become `[image unavailable: <path> (<reason>)]` placeholders
+  and produce `attachment_warnings` printed by the CLI and `/resume` (§3.7).
 
 ---
 
@@ -610,8 +681,9 @@ Merge order: hardcoded defaults → `~/.cluade/config.json` → `./.cluade/confi
 | Dependency | Required For | Notes |
 |------------|-------------|-------|
 | **Lua** 5.1 | Everything | Core runtime |
-| **curl** | provider.lua, web_search, web_fetch | HTTP transport to LLM API and the web tools |
+| **curl** | provider.lua, web_search, web_fetch, capabilities probe | HTTP transport to LLM API and the web tools |
 | **vendor/json.lua** | All JSON operations | Bundled, MIT-licensed, no C deps |
+| **pdftotext** (poppler-utils) | PDF `@path` attachments | Optional; only needed to attach PDFs |
 
 No Python, no Node.js, no LuaSocket, no systemd — intentionally minimal.
 
@@ -647,7 +719,19 @@ No Python, no Node.js, no LuaSocket, no systemd — intentionally minimal.
 
 `max_steps` is a safety backstop only; loop detection (§4.5) is the real guard.
 The `permissions` block overrides the per-tool defaults from `tools.lua` (§4.7);
-list only the tools you want to change. The values shown above are the defaults.
+list only the tools you want to change. The values shown above are the defaults,
+except `context_limit` is the fallback when a probe yields no window and `vision`
+is omitted by default (see below).
+
+`vision` (optional) overrides the auto-probed image-input capability: omitting it
+lets cluade query `{base_url}/models` for the selected model and set `vision` from
+the entry's image/vision modalities or capability flags; an explicit `true` or
+`false` in config always wins. `context_limit` works the same way: when omitted,
+the probe fills it from the model entry's `context_length`, `max_context_length`
+or `n_ctx`; if none is found the fallback is 200000. An explicit value — including
+`"context_limit": 200000` — always wins over the probe. Both keys are persisted
+by `Store.save_config` when explicitly set; `/model` re-probes for the new model
+(§3.7).
 
 `auto_compact` (default `true`) is the switch for automatic history compaction at
 `compact_threshold` (§4.4); setting it to `false` restores the warning-only
@@ -718,6 +802,12 @@ The example above is the minimum. Optional fields the run also persists:
 | `runtime_context` | `Agent:run` | Last emitted runtime-context snapshot; a new reminder is appended only when it changes, and `compact` clears it |
 | `completion_tokens`, `cache_hit_tokens`, `cache_miss_tokens` | `Agent:run` | Usage totals used by the status bar |
 
+Image parts are stored as `image_url` content parts with a `cluade_attachment`
+reference (`path`, `mime`, `size`, `mtime`) and the data URL blanked; on load,
+`Store.load_session` rehydrates matching files and replaces missing or changed
+images with `[image unavailable: <path> (<reason>)]` text placeholders, reporting
+warnings that the CLI and `/resume` print (§3.7).
+
 ---
 
 ## 11. Key Design Decisions
@@ -768,7 +858,7 @@ To add a **new skill**:
 3. **No streaming** — responses received in full; no progressive output.
 4. **Token estimation** — `#text / 3.5` is inaccurate for non-English or code-heavy content.
 5. **glob with `**`** — collapses the trailing segment to a `find -name` glob; intermediate path structure in the pattern (e.g. `a/**/b/*.lua`) is not enforced, only the final name and the search root. The pattern is passed to `find` as a quoted argument (never expanded by the shell), so a wildcard in a directory component of a non-recursive pattern is rejected with an error — use `**` instead.
-6. **No multi-modal** — text-only; no image/file upload.
+6. **Multimodal limits** — images require a vision-capable endpoint (or explicit `vision = true`) and are capped at 20 MB; text and PDF attachments are capped at 40,000 characters, and PDFs require `pdftotext`. Image references in saved sessions break if the file is moved, changed or deleted, degrading to text placeholders and warnings.
 7. **Session-only history** — arrow-key history is not persisted across sessions.
 8. **ASCII cursor positioning** — byte-based, not Unicode-aware; acceptable for CLI environment.
 9. **Background jobs are per-process** — the registry lives in memory (§6.3), so a job started in one cluade run is invisible to the next one and does not survive cluade exiting: `job_output`/`job_kill`/`job_list` only see jobs of the current process, while the log files under `.cluade/jobs/` remain on disk. Without `setsid` (busybox may lack it) the wrapper is not a process-group leader, so `job_kill` signals only the wrapper shell and the command it spawned can outlive it — the kill is best-effort, and grandchildren may need a manual `kill`.
