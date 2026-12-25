@@ -39,4 +39,25 @@ do
   ok(back == s, "control chars / quotes / backslash still round-trip")
 end
 
+-- 5. Invalid UTF-8 from binary files, legacy sessions, or tool output is
+-- sanitized instead of emitted raw (a single invalid byte makes the provider
+-- reject the whole request with HTTP 400 invalid unicode code point).
+do
+  local bad = "a" .. string.char(0xff) .. "b" .. string.char(0xc3) .. "c"
+  local enc = json.encode(bad)
+  ok(not enc:find("\255", 1, true), "invalid 0xFF lead byte is not emitted raw")
+  ok(not enc:find("\195", 1, true), "truncated 2-byte sequence is not emitted raw")
+  ok(enc:find("\239\191\189", 1, true) ~= nil, "invalid bytes become U+FFFD")
+  local back = json.decode(enc)
+  ok(back:sub(1, 5) == "a\239\191\189b",
+    "invalid byte decodes as U+FFFD while surrounding text survives")
+
+  local trunc = json.encode(string.char(0xE2, 0x82))
+  ok(not trunc:find("\226", 1, true) and not trunc:find("\130", 1, true),
+    "truncated multi-byte sequence leaves no raw UTF-8 bytes")
+  local badexp = json.decode(trunc)
+  ok(badexp == "\239\191\189\239\191\189",
+    "each invalid byte in a truncated sequence becomes U+FFFD")
+end
+
 if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end

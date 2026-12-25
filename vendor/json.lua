@@ -13,12 +13,61 @@ local ESCAPES = {
 }
 local ESC_REV = {b='\b', f='\f', n='\n', r='\r', t='\t'}
 
+local REPLACEMENT = "\239\191\189"  -- U+FFFD
+
+local function _sanitize_utf8(s)
+  s = s:gsub("%z", "")     -- strip null bytes
+  local out, n = {}, 0
+  local i, len = 1, #s
+  while i <= len do
+    local hi = s:find("[\128-\255]", i)
+    if not hi then
+      out[n + 1] = s:sub(i)
+      break
+    end
+    if hi > i then
+      n = n + 1
+      out[n] = s:sub(i, hi - 1)
+    end
+    local b1 = string.byte(s, hi)
+    local ok, width = false, 1
+    if b1 >= 0xC2 and b1 <= 0xDF then
+      local b2 = string.byte(s, hi + 1)
+      if b2 and b2 >= 0x80 and b2 <= 0xBF then ok, width = true, 2 end
+    elseif b1 >= 0xE0 and b1 <= 0xEF then
+      local b2, b3 = string.byte(s, hi + 1, hi + 2)
+      if b2 and b3 and b2 >= 0x80 and b2 <= 0xBF
+        and b3 >= 0x80 and b3 <= 0xBF
+        and not (b1 == 0xE0 and b2 < 0xA0)
+        and not (b1 == 0xED and b2 >= 0xA0) then
+        ok, width = true, 3
+      end
+    elseif b1 >= 0xF0 and b1 <= 0xF4 then
+      local b2, b3, b4 = string.byte(s, hi + 1, hi + 3)
+      if b2 and b3 and b4 and b2 >= 0x80 and b2 <= 0xBF
+        and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF
+        and not (b1 == 0xF0 and b2 < 0x90)
+        and not (b1 == 0xF4 and b2 > 0x8F) then
+        ok, width = true, 4
+      end
+    end
+    n = n + 1
+    if ok then
+      out[n] = s:sub(hi, hi + width - 1)
+      i = hi + width
+    else
+      out[n] = REPLACEMENT
+      i = hi + 1
+    end
+  end
+  return table.concat(out)
+end
+
 local function _encode_string(s)
-  s = s:gsub('\0', '')     -- strip null bytes
-  -- Pass UTF-8 (bytes >= 128) through untouched: raw UTF-8 is valid inside a
-  -- JSON string, and the decoder handles it. Control chars, quotes, and
-  -- backslashes are still escaped below. (Previously these bytes were replaced
-  -- with '?', which silently corrupted all non-ASCII in requests and sessions.)
+  -- Valid UTF-8 passes through losslessly; malformed bytes (binary files,
+  -- legacy sessions, tool output) become U+FFFD instead of producing a JSON
+  -- body the provider rejects with "invalid unicode code point".
+  s = _sanitize_utf8(s)
   return '"' .. s:gsub('[%c"\\]', function(c)
     local esc = ESCAPES[c]
     if esc then return esc end

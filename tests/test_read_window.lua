@@ -108,5 +108,24 @@ do
     "limit is clamped to 2000 lines")
 end
 
+-- Binary files must not leak raw bytes into a tool result: reject them with a
+-- pointed error instead of returning an unreadable blob for the JSON request.
+do
+  local f = assert(io.open(base .. "/pic.jpg", "wb"))
+  f:write(string.char(0xff, 0xd8, 0xff, 0xe0, 0, 0x10) .. "JFIF" .. string.char(0xff, 0xd9))
+  f:close()
+  local r = T.execute(base, "read", { filePath = "pic.jpg" })
+  ok(r.status == "error", "read rejects a binary file")
+  ok(tostring(r.error):find("binary", 1, true) ~= nil, "binary error names the problem")
+  ok(tostring(r.error):find("view_image", 1, true) ~= nil,
+    "binary error points at view_image / attachments")
+  ok(not tostring(r.error):find("\255", 1, true), "binary error leaks no raw bytes")
+
+  local nulf = assert(io.open(base .. "/data.bin", "wb"))
+  nulf:write("abc\0def"); nulf:close()
+  local r2 = T.execute(base, "read", { filePath = "data.bin" })
+  ok(r2.status == "error", "read rejects a NUL-containing file")
+end
+
 os.execute("rm -rf '" .. base .. "'")
 if fail == 0 then print("\nALL PASS") else print("\n" .. fail .. " FAILED"); os.exit(1) end

@@ -143,7 +143,7 @@ DEFS.read = {
   type = "function",
   ["function"] = {
     name = "read",
-    description = "Read a file from the local filesystem. Returns the content with line numbers.",
+    description = "Read a UTF-8 text file from the local filesystem. Returns the content with line numbers. Use view_image for images.",
     parameters = {
       type = "object",
       properties = {
@@ -493,23 +493,32 @@ local function _notice_if_capped(result)
   return result
 end
 
+local function _binary_file_error(path)
+  return path .. " appears to be a binary file (not valid UTF-8 text); "
+    .. "use view_image for images or @path to attach it"
+end
+
 local function _read_window(path, offset, limit)
-  local f, err = io.open(path, "r")
+  local f, err = io.open(path, "rb")
   if not f then return nil, err end
   local lines = {}
   local total, kept, bytes, capped, last = 0, 0, 0, false, offset - 1
-  for line in f:lines() do
+  local function handle_line(line)
     total = total + 1
     if not capped and total >= offset and kept < limit then
+      if line:find("\0", 1, true) or not Attachments._valid_utf8(line) then
+        return _binary_file_error(path)
+      end
       local text = line
       if #text > READ_MAX_LINE_CHARS then
-        text = text:sub(1, READ_MAX_LINE_CHARS)
-          .. "... (line truncated to " .. READ_MAX_LINE_CHARS .. " chars)"
+        local cut, truncated = Attachments._utf8_truncate(text, READ_MAX_LINE_CHARS)
+        if truncated then
+          text = cut .. "... (line truncated to " .. READ_MAX_LINE_CHARS .. " chars)"
+        end
       end
       local numbered = total .. ": " .. text
       if kept > 0 and bytes + #numbered + 1 > READ_MAX_BYTES then
-        capped = true
-        break   -- the capped footer prints no total, so stop streaming here
+        capped = true   -- the capped footer prints no total, so stop streaming
       else
         kept = kept + 1
         bytes = bytes + #numbered + 1
@@ -517,6 +526,31 @@ local function _read_window(path, offset, limit)
         lines[#lines + 1] = numbered
       end
     end
+  end
+  local buf = ""
+  while not capped do
+    local chunk = f:read(8192)
+    if not chunk then break end
+    if chunk:find("\0", 1, true) then
+      f:close()
+      return nil, _binary_file_error(path)
+    end
+    buf = buf .. chunk
+    local pos = 1
+    while true do
+      local nl = buf:find("\n", pos, true)
+      if not nl then break end
+      local herr = handle_line(buf:sub(pos, nl - 1))
+      if herr then f:close(); return nil, herr end
+      pos = nl + 1
+      if capped then break end
+    end
+    if capped then break end
+    buf = buf:sub(pos)
+  end
+  if not capped and buf ~= "" then
+    local herr = handle_line(buf)
+    if herr then f:close(); return nil, herr end
   end
   f:close()
   if total == 0 then
