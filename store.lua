@@ -1,12 +1,14 @@
 local json = require("vendor.json")
+local Content = require("content")
+local Attachments = require("attachments")
 
 local Store = {}
 
 -- Heal a replayed history: every assistant tool_call needs a matching
 -- role="tool" result or the API rejects the request and the model is left with
 -- an action it started but never saw finish. Insert a synthetic error result for
--- any unanswered call. Idempotent. Lives here (Store requires only json) so both
--- session load and the agent can share one definition.
+-- any unanswered call. Idempotent. Lives here (Store requires json, content and
+-- attachments) so both session load and the agent can share one definition.
 function Store.repair_tool_history(messages)
   local out = {}
   local i = 1
@@ -138,6 +140,68 @@ local function _merge_config(base, override)
   return base
 end
 
+local function _deep_copy(value)
+  if value == json.null then return json.null end
+  if type(value) ~= "table" then return value end
+  local out = {}
+  for k, v in pairs(value) do out[k] = _deep_copy(v) end
+  return out
+end
+
+local function _storable_session(data)
+  local out = {}
+  for k, v in pairs(data) do
+    if k ~= "attachment_warnings" then out[k] = _deep_copy(v) end
+  end
+  if type(out.messages) == "table" then
+    for _, m in ipairs(out.messages) do
+      if type(m) == "table" and type(m.content) == "table" then
+        for _, part in ipairs(m.content) do
+          if type(part) == "table" and part.type == "image_url"
+            and type(part.cluade_attachment) == "table" then
+            if type(part.image_url) ~= "table" then part.image_url = {} end
+            part.image_url.url = ""
+          end
+        end
+      end
+    end
+  end
+  return out
+end
+
+local function _hydrate_messages(messages)
+  local warnings = {}
+  for _, m in ipairs(messages or {}) do
+    if type(m) == "table" and type(m.content) == "table" then
+      local hydrated = {}
+      for _, part in ipairs(m.content) do
+        if type(part) == "table" and part.type == "image_url"
+          and type(part.cluade_attachment) == "table" then
+          local url, err = Attachments.hydrate_reference(part.cluade_attachment)
+          if url then
+            local copy = _deep_copy(part)
+            if type(copy.image_url) ~= "table" then copy.image_url = {} end
+            copy.image_url.url = url
+            hydrated[#hydrated + 1] = copy
+          else
+            local path = tostring(part.cluade_attachment.path or "?")
+            hydrated[#hydrated + 1] = {
+              type = "text",
+              text = "[image unavailable: " .. path .. " (" .. tostring(err) .. ")]",
+            }
+            warnings[#warnings + 1] = "image unavailable: " .. path
+              .. " (" .. tostring(err) .. ")"
+          end
+        else
+          hydrated[#hydrated + 1] = part
+        end
+      end
+      m.content = hydrated
+    end
+  end
+  return warnings
+end
+
 function Store.load_config(project_dir)
   local home = os.getenv("HOME") or os.getenv("USERPROFILE") or "/tmp"
   local defaults = {
@@ -241,9 +305,11 @@ function Store.load_session(sessions_dir, id)
   if not raw then return nil, "session not found: " .. id end
   local ok, parsed = pcall(json.decode, raw)
   if not ok then return nil, "corrupt session: " .. parsed end
-  -- Heal an interrupted write's orphan tool calls before the session is replayed.
+  parsed.attachment_warnings = nil
   if type(parsed.messages) == "table" then
     parsed.messages = Store.repair_tool_history(parsed.messages)
+    local warnings = _hydrate_messages(parsed.messages)
+    if #warnings > 0 then parsed.attachment_warnings = warnings end
   end
   return parsed
 end
@@ -251,7 +317,7 @@ end
 function Store.save_session(sessions_dir, id, data)
   _mkdir(sessions_dir)
   local path = sessions_dir .. "/" .. id .. ".json"
-  local body = json.encode(data)
+  local body = json.encode(_storable_session(data))
   return _write_file(path, body)
 end
 
@@ -318,12 +384,13 @@ function Store.search_sessions(sessions_dir, query, limit)
         local role, snippet
         for _, m in ipairs(parsed.messages or {}) do
           local content = (m.role == "user" or m.role == "assistant") and m.content
-          if type(content) == "string" then
-            local pos = content:lower():find(needle, 1, true)
+          if content ~= nil then
+            local text = Content.text_only(content)
+            local pos = text:lower():find(needle, 1, true)
             if pos then
               local from = math.max(1, pos - 60)
-              local to = math.min(#content, pos + #query + 60)
-              snippet = content:sub(from, to):gsub("%s+", " ")
+              local to = math.min(#text, pos + #query + 60)
+              snippet = text:sub(from, to):gsub("%s+", " ")
               role = m.role
               break
             end
@@ -360,12 +427,14 @@ function Store.make_session_id()
   return os.date("%Y%m%d-%H%M%S") .. "-" .. tostring(math.random(1000, 9999))
 end
 
--- A one-line title snippet from arbitrary text: first line, trimmed, truncated
--- to 50 chars (+ ellipsis) if longer. Returns nil for empty/non-string input.
--- Used as the session-title fallback and to label untitled sessions in listings.
+-- A one-line title snippet from arbitrary content: first line, trimmed, truncated
+-- to 50 chars (+ ellipsis) if longer. Accepts strings and content-part arrays via
+-- Content.text_of; returns nil for empty input. Used as the session-title fallback
+-- and to label untitled sessions in listings.
 function Store.title_snippet(text)
-  if type(text) ~= "string" then return nil end
-  local line = (text:match("^[^\n]*") or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  local value = Content.text_of(text)
+  if value == "" then return nil end
+  local line = (value:match("^[^\n]*") or ""):gsub("^%s+", ""):gsub("%s+$", "")
   if #line == 0 then return nil end
   if #line > 50 then line = line:sub(1, 50) .. "..." end
   return line
