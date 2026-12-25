@@ -154,6 +154,30 @@ local function _image_mime(data)
   return nil
 end
 
+function Attachments._canonical(path)
+  local f = io.popen("readlink -f " .. _shell_escape(path) .. " 2>/dev/null")
+  if not f then return path end
+  local out = f:read("*l")
+  f:close()
+  if out and #out > 0 then return out end
+  return path
+end
+
+local function _absolutize_cwd(cwd)
+  local base = cwd
+  if type(base) ~= "string" or base == "" then base = "." end
+  if base:sub(1, 1) == "/" then return base end
+  local resolved = Attachments._canonical(base)
+  if type(resolved) == "string" and resolved:sub(1, 1) == "/" then return resolved end
+  local f = io.popen("pwd 2>/dev/null")
+  if f then
+    local out = f:read("*l")
+    f:close()
+    if out and out:sub(1, 1) == "/" then return out end
+  end
+  return base
+end
+
 function Attachments.resolve_path(raw, cwd)
   if type(raw) ~= "string" or raw == "" then return nil end
   if raw == "~" then
@@ -162,7 +186,10 @@ function Attachments.resolve_path(raw, cwd)
     raw = (os.getenv("HOME") or "~") .. raw:sub(2)
   end
   local p = raw
-  if p:sub(1, 1) ~= "/" then p = tostring(cwd or ".") .. "/" .. p end
+  if p:sub(1, 1) ~= "/" then
+    local base = _absolutize_cwd(cwd)
+    p = base .. "/" .. p
+  end
   local segs = {}
   for seg in p:gmatch("[^/]+") do
     if seg == ".." then
@@ -172,15 +199,6 @@ function Attachments.resolve_path(raw, cwd)
     end
   end
   return "/" .. table.concat(segs, "/")
-end
-
-function Attachments._canonical(path)
-  local f = io.popen("readlink -f " .. _shell_escape(path) .. " 2>/dev/null")
-  if not f then return path end
-  local out = f:read("*l")
-  f:close()
-  if out and #out > 0 then return out end
-  return path
 end
 
 function Attachments._stat(path)
@@ -230,22 +248,34 @@ function Attachments._run_pdftotext(path)
   if os.execute("command -v timeout >/dev/null 2>&1") == 0 then
     cmd = "timeout " .. Attachments.PDF_TIMEOUT_S .. " " .. cmd
   end
-  local f = io.popen("( " .. cmd .. "\n) 2>&1; printf '\\n__PDF_EXIT__%s' \"$?\"")
-  if not f then return nil, "pdftotext failed to execute" end
+  local errf = os.tmpname()
+  local f = io.popen("( " .. cmd .. "\n) 2>" .. _shell_escape(errf)
+    .. "; printf '\\n__PDF_EXIT__%s' \"$?\"")
+  if not f then
+    os.remove(errf)
+    return nil, "pdftotext failed to execute"
+  end
   local out = f:read("*a") or ""
   f:close()
   local code = out:match("__PDF_EXIT__(%d+)%s*$")
   out = out:gsub("\n?__PDF_EXIT__%d+%s*$", "")
+  local err = ""
+  local ef = io.open(errf, "r")
+  if ef then err = (ef:read("*a") or ""):gsub("%s+$", ""); ef:close() end
+  os.remove(errf)
   if code ~= "0" then
-    local detail = out:gsub("^%s+", ""):gsub("%s+$", "")
+    local detail = (err ~= "" and err or out):gsub("^%s+", "")
     if #detail > 300 then detail = detail:sub(1, 300) end
     return nil, "pdftotext failed (" .. tostring(code) .. ")"
       .. (detail ~= "" and (": " .. detail) or "")
   end
+  if not _valid_utf8(out) then
+    return nil, "pdftotext produced invalid UTF-8 output"
+  end
   return out
 end
 
-local function _document_part(raw_path, path, text, truncated, kind_label)
+local function _document_part(raw_path, path, text, truncated, kind_label, mtime, size)
   local body = "[attached document: " .. (path:match("([^/]+)$") or path) .. "]\n" .. text
   if truncated then
     body = body .. "\n... [truncated at " .. Attachments.MAX_DOCUMENT_CHARS .. " characters]"
@@ -253,10 +283,11 @@ local function _document_part(raw_path, path, text, truncated, kind_label)
   local notice = raw_path .. " (" .. kind_label .. ", " .. _utf8_count(text) .. " chars)"
   return { raw_path = raw_path, path = path, kind = "document",
     mime = kind_label == "pdf text" and "application/pdf" or "text/plain",
+    size = size, mtime = mtime,
     notice = notice, parts = { { type = "text", text = body } } }
 end
 
-local function _load_text_part(raw_path, path)
+local function _load_text_part(raw_path, path, mtime, size)
   local max_bytes = Attachments.MAX_DOCUMENT_CHARS * 4 + 4
   local raw, err = _read_prefix(path, max_bytes)
   if not raw then return nil, raw_path .. ": " .. tostring(err) end
@@ -278,14 +309,17 @@ local function _load_text_part(raw_path, path)
     end
   end
   local text, truncated = _utf8_truncate(raw, Attachments.MAX_DOCUMENT_CHARS)
-  return _document_part(raw_path, path, text, truncated, "text")
+  return _document_part(raw_path, path, text, truncated, "text", mtime, size)
 end
 
-local function _load_pdf_part(raw_path, path)
+local function _load_pdf_part(raw_path, path, mtime, size)
   local out, err = Attachments._run_pdftotext(path)
   if not out then return nil, raw_path .. ": " .. tostring(err) end
+  if not _valid_utf8(out) then
+    return nil, raw_path .. ": PDF text is not valid UTF-8"
+  end
   local text, truncated = _utf8_truncate(out, Attachments.MAX_DOCUMENT_CHARS)
-  return _document_part(raw_path, path, text, truncated, "pdf text")
+  return _document_part(raw_path, path, text, truncated, "pdf text", mtime, size)
 end
 
 function Attachments._load_one(raw_path, cwd)
@@ -297,12 +331,12 @@ function Attachments._load_one(raw_path, cwd)
   if not head then return nil, raw_path .. ": " .. tostring(rerr) end
   local mime = _image_mime(head)
   if mime then return _load_image_part(raw_path, path, mime, mtime, size) end
-  if head:sub(1, 5) == "%PDF-" then return _load_pdf_part(raw_path, path) end
+  if head:sub(1, 5) == "%PDF-" then return _load_pdf_part(raw_path, path, mtime, size) end
   if head:find("\0", 1, true) then
     return nil, raw_path .. ": unsupported binary file "
       .. "(only images, text files and PDFs can be attached)"
   end
-  return _load_text_part(raw_path, path)
+  return _load_text_part(raw_path, path, mtime, size)
 end
 
 function Attachments.load(paths, cwd)
@@ -316,12 +350,19 @@ function Attachments.load(paths, cwd)
 end
 
 function Attachments.load_image(raw_path, cwd, display)
-  local item, err = Attachments._load_one(raw_path, cwd)
-  if not item then return nil, err end
-  if item.kind ~= "image" then
+  local path = Attachments.resolve_path(raw_path, cwd)
+  if not path then return nil, raw_path .. ": invalid path" end
+  local mtime, size, serr = Attachments._stat(path)
+  if not mtime then return nil, raw_path .. ": " .. tostring(serr) end
+  local head, rerr = _read_prefix(path, SNIFF_BYTES)
+  if not head then return nil, raw_path .. ": " .. tostring(rerr) end
+  local mime = _image_mime(head)
+  if not mime then
     return nil, (display or raw_path)
       .. " is not an image file (PNG, JPEG, GIF and WebP are supported)"
   end
+  local item, err = _load_image_part(raw_path, path, mime, mtime, size)
+  if not item then return nil, err end
   if display and display ~= item.raw_path then
     return {
       raw_path = display,

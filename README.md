@@ -703,7 +703,6 @@ No Python, no Node.js, no LuaSocket, no systemd — intentionally minimal.
   "request_timeout": 600,
   "thinking": true,
   "reasoning_effort": "max",
-  "context_limit": 200000,
   "compact_threshold": 0.85,
   "auto_compact": true,
   "compact_retain_ratio": 0.16,
@@ -719,9 +718,9 @@ No Python, no Node.js, no LuaSocket, no systemd — intentionally minimal.
 
 `max_steps` is a safety backstop only; loop detection (§4.5) is the real guard.
 The `permissions` block overrides the per-tool defaults from `tools.lua` (§4.7);
-list only the tools you want to change. The values shown above are the defaults,
-except `context_limit` is the fallback when a probe yields no window and `vision`
-is omitted by default (see below).
+list only the tools you want to change. The values shown above are the defaults;
+`context_limit` is omitted here because it is auto-probed (with a 200000 fallback
+when a probe yields no window), and `vision` is omitted by default (see below).
 
 `vision` (optional) overrides the auto-probed image-input capability: omitting it
 lets cluade query `{base_url}/models` for the selected model and set `vision` from

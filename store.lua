@@ -158,8 +158,11 @@ local function _storable_session(data)
       if type(m) == "table" and type(m.content) == "table" then
         for _, part in ipairs(m.content) do
           if type(part) == "table" and part.type == "image_url"
-            and type(part.cluade_attachment) == "table" then
-            if type(part.image_url) ~= "table" then part.image_url = {} end
+            and type(part.cluade_attachment) == "table"
+            and part.cluade_attachment ~= json.null then
+            if type(part.image_url) ~= "table" or part.image_url == json.null then
+              part.image_url = {}
+            end
             part.image_url.url = ""
           end
         end
@@ -176,11 +179,14 @@ local function _hydrate_messages(messages)
       local hydrated = {}
       for _, part in ipairs(m.content) do
         if type(part) == "table" and part.type == "image_url"
-          and type(part.cluade_attachment) == "table" then
+          and type(part.cluade_attachment) == "table"
+          and part.cluade_attachment ~= json.null then
           local url, err = Attachments.hydrate_reference(part.cluade_attachment)
           if url then
             local copy = _deep_copy(part)
-            if type(copy.image_url) ~= "table" then copy.image_url = {} end
+            if type(copy.image_url) ~= "table" or copy.image_url == json.null then
+              copy.image_url = {}
+            end
             copy.image_url.url = url
             hydrated[#hydrated + 1] = copy
           else

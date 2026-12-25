@@ -19,6 +19,10 @@ ok(Capabilities.vision_from_entry({ modalities = { vision = false } }) == false,
 ok(Capabilities.vision_from_entry({ vision = true }) == true, "vision flag true")
 ok(Capabilities.vision_from_entry({ supports_vision = false }) == false, "supports_vision false")
 ok(Capabilities.vision_from_entry({}) == nil, "empty entry is unknown")
+ok(Capabilities.vision_from_entry({ capabilities = { image_input = true } }) == true,
+  "capabilities dict image_input true")
+ok(Capabilities.vision_from_entry({ modalities = { image_input = false } }) == false,
+  "modalities dict image_input false")
 ok(Capabilities.window_from_entry({ context_length = 128000 }) == 128000, "context_length")
 ok(Capabilities.window_from_entry({ max_context_length = 64000 }) == 64000, "max_context_length")
 ok(Capabilities.window_from_entry({ meta = { n_ctx = 32000 } }) == 32000, "meta.n_ctx")
@@ -45,6 +49,14 @@ local explicit = { base_url = "http://x", model = "m", vision = false,
 Capabilities.with_known_info(explicit)
 ok(explicit.vision == false and explicit.context_limit == 5000,
   "explicit vision and context_limit are never overridden")
+
+Capabilities._fetch = function() return body end
+local null_cfg = { base_url = "http://x", model = "m",
+  vision = json.null, context_limit = json.null }
+Capabilities.with_known_info(null_cfg)
+ok(null_cfg._vision_explicit == false and null_cfg._context_limit_explicit == false
+  and null_cfg.vision == true and null_cfg.context_limit == 128000,
+  "json.null config capabilities count as absent and are probed")
 
 Capabilities._fetch = function() return nil end
 local failed = { base_url = "http://x", model = "m", _vision_explicit = false,

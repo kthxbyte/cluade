@@ -1,6 +1,7 @@
 package.path = "./?.lua;./?/init.lua;" .. package.path
 local Tools = require("tools")
 local Provider = require("provider")
+local json = require("vendor.json")
 
 local fail = 0
 local function ok(cond, msg)
@@ -64,6 +65,17 @@ ok(not_image.status == "error" and not_image.error:find("not an image", 1, true)
   "view_image rejects non-images")
 local missing = Tools.execute(tmp, "view_image", { path = "nope.png" })
 ok(missing.status == "error", "view_image reports missing files as tool errors")
+local ok_num, num_res = pcall(Tools.execute, tmp, "view_image", 42)
+ok(ok_num and type(num_res) == "table" and num_res.status == "error",
+  "view_image handles non-table params without crashing")
+
+local rel_view_dir = ".cluade_relview_" .. (os.tmpname():match("([^/]+)$") or "tmp")
+os.execute("mkdir -p '" .. rel_view_dir .. "'")
+write_png(rel_view_dir .. "/rel.png")
+local rel_view = Tools.execute(rel_view_dir, "view_image", { path = "rel.png" })
+ok(rel_view.status == "ok" and rel_view.output:find("attached image", 1, true) ~= nil,
+  "view_image works with a relative cwd")
+os.execute("rm -rf '" .. rel_view_dir .. "'")
 
 local messages = {
   { role = "user", content = {
@@ -81,6 +93,26 @@ ok(wire[1].content[2].image_url.url == "data:image/png;base64,AAAA",
 ok(messages[1].content[2].cluade_attachment ~= nil, "sanitize does not mutate live messages")
 ok(wire[1].content[1].text == "hi" and wire[2].content == "ok",
   "text and string messages pass through")
+local nested_null_messages = {
+  { role = "user", content = {
+    { type = "image_url",
+      image_url = { url = "data:image/png;base64,AAAA", detail = json.null },
+      meta = json.null,
+      cluade_attachment = { path = png, mime = "image/png", size = 1, mtime = 1,
+        extra = json.null } },
+  } },
+}
+local nested_wire = Provider._sanitize_messages(nested_null_messages)
+ok(nested_wire[1].content[1].image_url.detail == json.null
+  and nested_wire[1].content[1].meta == json.null,
+  "provider sanitize preserves nested json.null sentinels")
+local nested_encoded = json.encode(nested_wire[1].content[1])
+ok(nested_encoded:find('"detail":null', 1, true) ~= nil
+  and nested_encoded:find('"meta":null', 1, true) ~= nil
+  and nested_encoded:find('"meta":{}', 1, true) == nil,
+  "nested json.null values encode as null, not empty objects")
+ok(nested_wire[1].content[1].cluade_attachment == nil,
+  "provider sanitize strips metadata with nested null values")
 
 local ordered_messages = {
   { role = "user", content = {

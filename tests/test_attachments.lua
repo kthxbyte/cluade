@@ -17,6 +17,9 @@ local paths, rest = A.parse_prefix('@"my file.txt" @other.png explain this')
 ok(#paths == 2 and paths[1] == "my file.txt" and paths[2] == "other.png",
   "quoted and bare leading attachments parse")
 ok(rest == "explain this", "question text remains")
+local qpaths, qrest = A.parse_prefix('@"say \\"hi\\".txt" remaining')
+ok(#qpaths == 1 and qpaths[1] == 'say "hi".txt' and qrest == "remaining",
+  "escaped quotes inside a quoted attachment path parse")
 local p0, r0 = A.parse_prefix("what about @file later")
 ok(#p0 == 0 and r0 == "what about @file later", "non-leading @ stays in question")
 
@@ -24,10 +27,18 @@ ok(A._base64_encode("Man") == "TWFu", "base64 known vector")
 ok(A._base64_encode("Ma") == "TWE=", "base64 one padding")
 ok(A._base64_encode("M") == "TQ==", "base64 two padding")
 
+local cwd_abs = A._canonical(".")
+local rel_note = A.resolve_path("note.txt", ".")
+ok(rel_note == cwd_abs .. "/note.txt",
+  "resolve_path absolutizes a relative cwd before joining")
+
 local txt = write("note.txt", "hello document")
 local text_att = assert(A._load_one(txt, tmp))
 ok(text_att.kind == "document" and text_att.parts[1].type == "text",
   "text file becomes a text part")
+local txt_mtime, txt_size = A._stat(txt)
+ok(text_att.size == txt_size and text_att.mtime == txt_mtime,
+  "document attachment carries file size and mtime")
 ok(text_att.parts[1].text:find("[attached document: note.txt]\nhello document", 1, true),
   "text body carries document marker")
 
@@ -57,6 +68,23 @@ local pdf_bad, pdf_err = A._load_one(pdf, tmp)
 A._run_pdftotext = real_pdf
 ok(pdf_bad == nil and tostring(pdf_err):find("pdftotext", 1, true) ~= nil,
   "missing PDF tool is an attachment error")
+local pdf_called = false
+A._run_pdftotext = function() pdf_called = true; return "should not run" end
+local pdf_img, pdf_img_err = A.load_image(pdf, tmp)
+A._run_pdftotext = real_pdf
+ok(pdf_img == nil and not pdf_called
+  and tostring(pdf_img_err):find("not an image", 1, true) ~= nil,
+  "load_image sniffs magic bytes and never runs pdftotext on a PDF")
+A._run_pdftotext = function() return string.char(255, 254) .. "bad" end
+local pbad_utf8, pbad_utf8_err = A._load_one(pdf, tmp)
+A._run_pdftotext = real_pdf
+ok(pbad_utf8 == nil and tostring(pbad_utf8_err):find("UTF-8", 1, true) ~= nil,
+  "invalid UTF-8 PDF output is rejected")
+
+local bad_utf8 = write("badutf8.txt", "ok " .. string.char(255, 254))
+local bu, bu_err = A._load_one(bad_utf8, tmp)
+ok(bu == nil and tostring(bu_err):find("not valid UTF-8", 1, true) ~= nil,
+  "invalid UTF-8 text is rejected")
 
 local big = write("big.txt", string.rep("a", 40005))
 local big_att = assert(A._load_one(big, tmp))
@@ -73,10 +101,42 @@ ok(#prep.attachment_parts == 1 and prep.question == "Describe the attached image
 local prep_doc = assert(A.prepare_input("@note.txt summarize", tmp, false))
 ok(prep_doc.question == "summarize" and #prep_doc.attachment_parts == 1,
   "documents work without vision")
+ok(A.default_question({ img, img }) == "Describe the attached images.",
+  "default question uses plural for images")
+local second_doc = assert(A._load_one(write("second.txt", "second"), tmp))
+ok(A.default_question({ text_att, second_doc }) == "Summarize the attached documents.",
+  "default question uses plural for documents")
+ok(A.default_question({ img, text_att }) == "Describe the attached files.",
+  "default question handles mixed image and document attachments")
 
 local notimg, nerr = A.load_image(txt, tmp)
 ok(notimg == nil and tostring(nerr):find("not an image", 1, true) ~= nil,
   "load_image rejects non-images")
+local bin_path = write("blob.dat", "abc\0def")
+local bin_img, bin_img_err = A.load_image(bin_path, tmp)
+ok(bin_img == nil and tostring(bin_img_err):find("not an image", 1, true) ~= nil,
+  "load_image reports binary non-images as not an image")
+local missing_img, missing_img_err = A.load_image(tmp .. "/missing.png", tmp)
+ok(missing_img == nil and tostring(missing_img_err):find("no such file", 1, true) ~= nil,
+  "load_image still reports missing files")
+local old_max_image = A.MAX_IMAGE_BYTES
+A.MAX_IMAGE_BYTES = 8
+local over_img, over_err = A._load_one(png, tmp)
+A.MAX_IMAGE_BYTES = old_max_image
+ok(over_img == nil and tostring(over_err):find("over the", 1, true) ~= nil
+  and tostring(over_err):find("limit", 1, true) ~= nil,
+  "image over the size cap is rejected")
+
+local rel_dir = ".cluade_reltest_" .. (os.tmpname():match("([^/]+)$") or "tmp")
+os.execute("mkdir -p '" .. rel_dir .. "'")
+local rel_png = rel_dir .. "/rel.png"
+local rpf = assert(io.open(rel_png, "wb"))
+rpf:write(string.char(137, 80, 78, 71, 13, 10, 26, 10) .. "rel"); rpf:close()
+local rel_loaded, rel_load_err = A._load_one("rel.png", rel_dir)
+ok(rel_loaded and rel_loaded.kind == "image"
+  and rel_loaded.path == cwd_abs .. "/" .. rel_png,
+  "attachment load works with a relative cwd")
+os.execute("rm -rf '" .. rel_dir .. "'")
 
 local loaded = assert(A.load({ txt }, tmp))
 ok(#loaded == 1 and loaded[1].kind == "document", "load resolves relative paths")

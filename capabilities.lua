@@ -67,6 +67,9 @@ function Capabilities.vision_from_entry(entry)
       for _, flag in ipairs({ "vision", "image", "images" }) do
         if type(value[flag]) == "boolean" then return value[flag] end
       end
+      for token in pairs(IMAGE_VALUES) do
+        if type(value[token]) == "boolean" then return value[token] end
+      end
       found = _from_modalities(value)
       if found ~= nil then return found end
     end
@@ -93,10 +96,11 @@ function Capabilities.with_known_info(config, opts)
   opts = opts or {}
   if type(config) ~= "table" then return config end
   if config._vision_explicit == nil then
-    config._vision_explicit = config.vision ~= nil
+    config._vision_explicit = config.vision ~= nil and config.vision ~= json.null
   end
   if config._context_limit_explicit == nil then
     config._context_limit_explicit = config.context_limit ~= nil
+      and config.context_limit ~= json.null
   end
   if not opts.force and config._capabilities_model == config.model then
     return config

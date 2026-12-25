@@ -908,15 +908,17 @@ function Tools._job_start(cwd, params)
 end
 
 local function _within_cwd(cwd_canon, path_canon)
+  if type(cwd_canon) ~= "string" or cwd_canon == "" then cwd_canon = "." end
+  if type(path_canon) ~= "string" then return false end
   if cwd_canon == "/" then
-    return type(path_canon) == "string" and path_canon:sub(1, 1) == "/"
+    return path_canon:sub(1, 1) == "/"
   end
   return path_canon == cwd_canon
     or path_canon:sub(1, #cwd_canon + 1) == cwd_canon .. "/"
 end
 
 function Tools.execute_view_image(cwd, params)
-  local raw = params and params.path
+  local raw = type(params) == "table" and params.path or nil
   if type(raw) ~= "string" or raw == "" then
     return ({ status = "error", error = "missing required param: path" }), 0
   end
@@ -924,7 +926,7 @@ function Tools.execute_view_image(cwd, params)
   if not resolved then
     return ({ status = "error", error = "invalid path: " .. raw }), 0
   end
-  local cwd_canon = Attachments._canonical(cwd)
+  local cwd_canon = Attachments._canonical(cwd or ".")
   local path_canon = Attachments._canonical(resolved)
   if not _within_cwd(cwd_canon, path_canon) then
     return ({ status = "error", error = "path escapes the current working directory: " .. raw }), 0

@@ -51,19 +51,19 @@ function HttpProvider._sleep(seconds)
   end
 end
 
+local function _copy_value(value)
+  if value == json.null then return json.null end
+  if type(value) ~= "table" then return value end
+  local out = {}
+  for k, v in pairs(value) do out[k] = _copy_value(v) end
+  return out
+end
+
 local function _sanitize_part(part)
   if type(part) ~= "table" or part.cluade_attachment == nil then return part end
   local copy = {}
   for k, v in pairs(part) do
-    if k ~= "cluade_attachment" then
-      if type(v) == "table" then
-        local nested = {}
-        for nk, nv in pairs(v) do nested[nk] = nv end
-        copy[k] = nested
-      else
-        copy[k] = v
-      end
-    end
+    if k ~= "cluade_attachment" then copy[k] = _copy_value(v) end
   end
   return copy
 end

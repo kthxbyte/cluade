@@ -41,6 +41,17 @@ local loaded = assert(Store.load_session(tmp .. "/sessions", "mm"))
 ok(loaded.messages[2].content[2].image_url.url == data_url,
   "load rehydrates the image data URL")
 ok(loaded.attachment_warnings == nil, "valid rehydrate has no warnings")
+assert(Store.save_session(tmp .. "/sessions", "mm_resaved", loaded))
+local rsf = assert(io.open(tmp .. "/sessions/mm_resaved.json", "r"))
+local rsbody = rsf:read("*a"); rsf:close()
+ok(not rsbody:find(A._base64_encode(png), 1, true),
+  "re-saved valid session stores no image base64")
+ok(rsbody:find('"cluade_attachment"', 1, true) ~= nil,
+  "re-saved valid session keeps attachment metadata")
+local reloaded_mm = assert(Store.load_session(tmp .. "/sessions", "mm_resaved"))
+ok(reloaded_mm.messages[2].content[2].image_url.url == data_url
+  and reloaded_mm.attachment_warnings == nil,
+  "re-saved valid session rehydrates its image")
 
 local null_session = Store.new_session_data(tmp)
 null_session.id = "nulls"
@@ -92,6 +103,39 @@ local bad_part = bad_loaded and bad_loaded.messages[1].content[2]
 ok(ok_bad_save and bad_part and bad_part.type == "image_url"
   and bad_part.image_url.url == remote_url and bad_loaded.attachment_warnings == nil,
   "malformed attachment metadata does not crash and is left untouched")
+
+local nullmeta = Store.new_session_data(tmp)
+nullmeta.id = "nullmeta"
+nullmeta.messages = { { role = "user", content = {
+  { type = "text", text = "null metadata" },
+  { type = "image_url", image_url = { url = remote_url }, cluade_attachment = json.null },
+} } }
+assert(Store.save_session(tmp .. "/sessions", nullmeta.id, nullmeta))
+local nullmeta_loaded = assert(Store.load_session(tmp .. "/sessions", "nullmeta"))
+local nullmeta_part = nullmeta_loaded.messages[1].content[2]
+ok(nullmeta_part.type == "image_url" and nullmeta_part.image_url.url == remote_url
+  and nullmeta_part.cluade_attachment == json.null
+  and nullmeta_loaded.attachment_warnings == nil,
+  "null attachment metadata keeps the image part intact across save/load")
+local nmf = assert(io.open(tmp .. "/sessions/nullmeta.json", "r"))
+local nmbody = nmf:read("*a"); nmf:close()
+ok(nmbody:find('"cluade_attachment":null', 1, true) ~= nil
+  and nmbody:find('"url":"' .. remote_url .. '"', 1, true) ~= nil,
+  "null attachment metadata is stored without blanking image_url")
+
+local nullurl = Store.new_session_data(tmp)
+nullurl.id = "nullurl"
+nullurl.messages = { { role = "user", content = {
+  { type = "image_url", image_url = json.null,
+    cluade_attachment = { path = png_path, mime = "image/png", size = size, mtime = mtime } },
+} } }
+assert(Store.save_session(tmp .. "/sessions", nullurl.id, nullurl))
+ok(json.null.url == nil, "saving does not mutate the shared json.null sentinel")
+local nullurl_loaded = assert(Store.load_session(tmp .. "/sessions", "nullurl"))
+local nullurl_part = nullurl_loaded.messages[1].content[1]
+ok(nullurl_part.type == "image_url" and nullurl_part.image_url.url == data_url
+  and json.null.url == nil,
+  "restoring a null image_url rehydrates without mutating json.null")
 
 local ok_badmsgs, saved_badmsgs = pcall(
   Store.save_session, tmp .. "/malformed", "badmsgs",
