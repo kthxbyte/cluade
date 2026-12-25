@@ -1,4 +1,5 @@
 local json = require("vendor.json")
+local Content = require("content")
 local Store = require("store")
 local c = require("colors")
 local LoopDetect = require("loopdetect")
@@ -141,11 +142,14 @@ end
 function Agent._tool_names(config)
   config = config or {}
   if config.plan then
-    return { "read", "grep", "glob", "web_search", "web_fetch", "compact", "session_search", "skill" }
+    local names = { "read", "grep", "glob", "web_search", "web_fetch", "compact", "session_search", "skill" }
+    if config.vision == true then names[#names + 1] = "view_image" end
+    return names
   end
   local names = { "read", "write", "edit", "bash", "glob", "grep",
     "web_search", "web_fetch", "compact", "skill", "subagent", "ask", "set_title",
     "todo_write", "job_output", "job_kill", "job_list", "session_search" }
+  if config.vision == true then names[#names + 1] = "view_image" end
   -- `subagent`/`ask` need a human, so they're dropped in an unattended --subagent
   -- run; the job tools belong to this process's registry, absent in a child;
   -- `set_title`/`todo_write` write to a persisted session, so they're dropped in
@@ -448,7 +452,16 @@ Agent.COMPACT_SYSTEM_PROMPT = table.concat({
 }, "\n")
 
 local function _msg_tokens(m)
-  return math.floor(#json.encode(m) / 3.5)
+  local content = type(m) == "table" and m.content or ""
+  local copy = {}
+  if type(m) == "table" then
+    for k, v in pairs(m) do
+      if k ~= "content" then copy[k] = v end
+    end
+  end
+  copy.content = Content.text_of(content)
+  return math.floor(#json.encode(copy) / 3.5)
+    + Content.image_count(content) * 768
 end
 Agent._msg_tokens = _msg_tokens
 
@@ -482,7 +495,16 @@ end
 function Agent._span_for_summary(span, budget_chars)
   local picked, used = {}, 0
   for i = #span, 1, -1 do
-    local text = json.encode(span[i])
+    local message = span[i]
+    if type(message) == "table" and type(message.content) == "table" then
+      local copy = {}
+      for k, v in pairs(message) do
+        if k ~= "content" then copy[k] = v end
+      end
+      copy.content = Content.text_of(message.content)
+      message = copy
+    end
+    local text = json.encode(message)
     local room = budget_chars - used
     if room <= 200 then break end
     if #text > 4000 then text = text:sub(1, 4000) .. "... [truncated]" end
@@ -594,7 +616,7 @@ function Agent:compact_history(llm, messages, opts)
   return new_messages
 end
 
-function Agent:run(session, input)
+function Agent:run(session, input, attachment_parts)
   local provider = require("provider")
   local HttpProvider = provider
   local llm = HttpProvider:new(self.config)
@@ -635,7 +657,14 @@ function Agent:run(session, input)
   messages[1].content = (#aug > 0) and (base .. AUGMENT_MARK .. aug) or base
 
   if input then
-    messages[#messages + 1] = { role = "user", content = input }
+    local content = input
+    if attachment_parts and #attachment_parts > 0 then
+      content = { { type = "text", text = input } }
+      for _, part in ipairs(attachment_parts) do
+        content[#content + 1] = part
+      end
+    end
+    messages[#messages + 1] = { role = "user", content = content }
   end
 
   -- Runtime context: current cheap facts, emitted only when they differ from the
@@ -662,7 +691,7 @@ function Agent:run(session, input)
   local function _estimate_total()
     local total = 0
     for _, m in ipairs(messages) do
-      total = total + math.floor(#json.encode(m) / 3.5)
+      total = total + _msg_tokens(m)
     end
     return total
   end
@@ -751,6 +780,7 @@ function Agent:run(session, input)
       if self.config.show_tools_json then
         io.write(c.step(Agent._format_tools_debug(response)) .. "\n")
       end
+      local pending_attachment_parts = {}
       for _, tc in ipairs(response.tool_calls) do
         -- A provider can emit a tool_call that is not a table, carries no
         -- `function` object, or whose arguments decode to something other than
@@ -810,11 +840,29 @@ function Agent:run(session, input)
           io.write("\n")
         end
 
+        local result_for_history = result
+        if type(result) == "table" and result.attachments ~= nil then
+          result_for_history = {}
+          for k, v in pairs(result) do
+            if k ~= "attachments" then result_for_history[k] = v end
+          end
+        end
         messages[#messages + 1] = {
           role = "tool",
           tool_call_id = tc_id,
-          content = json.encode(result),
+          content = json.encode(result_for_history),
         }
+        if type(result) == "table" and result.status ~= "error"
+          and type(result.attachments) == "table" and #result.attachments > 0 then
+          pending_attachment_parts[#pending_attachment_parts + 1] = {
+            type = "text",
+            text = "[context:attachment] " .. tostring(name)
+              .. " loaded " .. tostring(params.path or ""),
+          }
+          for _, part in ipairs(result.attachments) do
+            pending_attachment_parts[#pending_attachment_parts + 1] = part
+          end
+        end
 
         -- Normalized signature: use the parsed params (key order canonicalized)
         -- when available, else fall back to the raw arg string so a call whose
@@ -855,6 +903,10 @@ function Agent:run(session, input)
           session.todos = result.todos
           todo_steps = 0
         end
+      end
+
+      if #pending_attachment_parts > 0 then
+        messages[#messages + 1] = { role = "user", content = pending_attachment_parts }
       end
 
       local action, reason = detector:check()
