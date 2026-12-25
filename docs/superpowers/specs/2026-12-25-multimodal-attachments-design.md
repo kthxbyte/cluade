@@ -113,12 +113,13 @@ PDF timeout 30 seconds, sniff prefix 8192 bytes.
 - `default_question(attachments)`: singular/plural defaults for images, documents
   and mixed batches (`Describe the attached image.`, etc.).
 - `prepare_input(text, cwd, vision_enabled)`: the single prompt-entry helper. It
-  parses the prefix; with no paths it returns `{question=text, parts=nil,
-  notices={}}`. With paths it loads them, rejects any image when vision is not
-  explicitly enabled (`vision = true` guidance error), builds the question
-  (defaulting when empty), and returns `{question, parts}` where `parts` is
-  `[{"type":"text","text":question}, ...attachment parts]` plus notices. Any
-  attachment error aborts the whole batch before touching the session.
+  parses the prefix; with no paths it returns `{question=text,
+  attachment_parts=nil, notices={}}`. With paths it loads them, rejects any image
+  when vision is not explicitly enabled (`vision = true` guidance error), builds
+  the question (defaulting when empty), and returns `{question, attachment_parts,
+  notices}` where `attachment_parts` contains only media parts (the text part is
+  added by `Agent:run`). Any attachment error aborts the whole batch before
+  touching the session.
 
 ### 3. `capabilities.lua`
 
@@ -162,7 +163,7 @@ about 2 seconds, never raises).
   - Error → print `[cluade] cannot attach: <error>`; no session message, no model
     call, no status line.
   - Success with attachments → print `[cluade] attached <notice>` per file, then
-    call `agent:run(session, question, parts)`.
+    call `agent:run(session, question, attachment_parts)`.
   - Plain prompts keep passing only the string so existing behavior/session
     format is unchanged.
 - `/help` mentions `@file` attachments; README documents syntax, limits,
@@ -170,10 +171,11 @@ about 2 seconds, never raises).
 
 ### 5. Agent and tools
 
-- `Agent:run(session, input, attachments?)`: when `attachments` is present, the
-  user message content is `[{"type":"text","text":input}, ...attachments]`;
-  otherwise string `input`. The message is appended after the existing system
-  and repair steps, exactly like a normal prompt.
+- `Agent:run(session, input, attachment_parts?)`: when `attachment_parts` is
+  present, the user message content is
+  `[{"type":"text","text":input}, ...attachment_parts]`; otherwise string
+  `input`. The message is appended after the existing system and repair steps,
+  exactly like a normal prompt.
 - `view_image` tool:
   - `DEFS.view_image` takes required `path`; description tells the model to load
     a PNG/JPEG/GIF/WebP image so it can see it on the next turn.
