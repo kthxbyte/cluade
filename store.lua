@@ -148,7 +148,6 @@ function Store.load_config(project_dir)
     max_tokens = 131072,
     request_timeout = 600,
     request_retries = 2,   -- retries after the first attempt for transient failures
-    context_limit = 200000,
     compact_threshold = 0.85,
     auto_compact = true,          -- summarize by threshold instead of only warning
     compact_retain_ratio = 0.16,  -- share of the context kept verbatim by auto-compaction
@@ -160,18 +159,39 @@ function Store.load_config(project_dir)
     -- Agent:init); absent that, the tool defaults stand.
   }
 
+  local explicit = { vision = false, context_limit = false }
+  local function _strip_null_capabilities(parsed)
+    if type(parsed) ~= "table" then return end
+    if parsed.vision == json.null then parsed.vision = nil end
+    if parsed.context_limit == json.null then parsed.context_limit = nil end
+  end
+  local function _note_explicit(parsed)
+    if type(parsed) == "table" then
+      if parsed.vision ~= nil then explicit.vision = true end
+      if parsed.context_limit ~= nil then explicit.context_limit = true end
+    end
+  end
+
   local home_config_path = home .. "/.cluade/config.json"
   local home_raw = _read_file(home_config_path)
   if home_raw then
     local ok, parsed = pcall(json.decode, home_raw)
-    if ok then _merge_config(defaults, parsed) end
+    if ok then
+      _strip_null_capabilities(parsed)
+      _note_explicit(parsed)
+      _merge_config(defaults, parsed)
+    end
   end
 
   local project_config_path = project_dir .. "/.cluade/config.json"
   local proj_raw = _read_file(project_config_path)
   if proj_raw then
     local ok, parsed = pcall(json.decode, proj_raw)
-    if ok then _merge_config(defaults, parsed) end
+    if ok then
+      _strip_null_capabilities(parsed)
+      _note_explicit(parsed)
+      _merge_config(defaults, parsed)
+    end
   end
 
   -- DEEPSEEK_API_KEY is honored too: DeepSeek is cluade's default provider, so
@@ -182,6 +202,8 @@ function Store.load_config(project_dir)
     defaults.api_key = env_key
   end
 
+  defaults._vision_explicit = explicit.vision
+  defaults._context_limit_explicit = explicit.context_limit
   return defaults
 end
 
@@ -190,16 +212,25 @@ end
 -- plan) that must never be written back to disk.
 local CONFIG_KEYS = {
   "base_url", "model", "api_key", "max_steps", "max_tokens", "request_timeout",
-  "context_limit", "compact_threshold", "auto_compact", "compact_retain_ratio",
+  "vision", "context_limit", "compact_threshold", "auto_compact", "compact_retain_ratio",
   "compact_max_tokens", "overflow_retries", "observe_writes", "permissions", "system_prompt",
   "host",
 }
+
+local function _explicit_value(config, key)
+  if key == "vision" and config._vision_explicit == false then return nil end
+  if key == "context_limit" and config._context_limit_explicit == false then return nil end
+  local value = config[key]
+  if value == json.null then return nil end
+  return value
+end
 
 -- Persist the config whitelist to ~/.cluade/config.json. Returns ok, err.
 function Store.save_config(home, config)
   local out = {}
   for _, k in ipairs(CONFIG_KEYS) do
-    if config[k] ~= nil then out[k] = config[k] end
+    local value = _explicit_value(config, k)
+    if value ~= nil then out[k] = value end
   end
   return _write_file(home .. "/.cluade/config.json", json.encode(out) .. "\n")
 end
